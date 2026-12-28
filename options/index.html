@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AntiScroll settings</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="../shared/settings.js"></script>
+  <script defer src="options.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">AntiScroll</p>
+      <h1>Settings</h1>
+      <p>Choose how long to pause and how much time to spend on Instagram.</p>
+    </header>
+
+    <form id="settings" novalidate>
+      <fieldset id="controls" disabled>
+        <legend class="visually-hidden">Access and diagnostics preferences</legend>
+        <h2 class="first-heading">Direct messages</h2>
+        <label class="setting" for="graceSeconds">
+          <span>DM grace period</span>
+          <span class="duration">
+            <input id="graceSeconds" name="graceSeconds" type="number" step="1" required aria-describedby="durationHelp">
+            <span>seconds</span>
+          </span>
+        </label>
+        <p class="description">Also used for temporary messaging access when unread status is unavailable.</p>
+
+        <h2>Browsing override</h2>
+        <label class="setting" for="waitSeconds">
+          <span>Override wait</span>
+          <span class="duration">
+            <input id="waitSeconds" name="waitSeconds" type="number" step="1" required aria-describedby="durationHelp">
+            <span>seconds</span>
+          </span>
+        </label>
+        <label class="setting" for="wordCount">
+          <span>Typing challenge</span>
+          <select id="wordCount" name="wordCount"></select>
+        </label>
+        <label class="setting" for="browseSeconds">
+          <span>Browsing window</span>
+          <span class="duration">
+            <input id="browseSeconds" name="browseSeconds" type="number" step="1" required aria-describedby="durationHelp">
+            <span>seconds</span>
+          </span>
+        </label>
+        <p id="durationHelp" class="description"></p>
+        <p class="description">Changes apply to the next access window or challenge.</p>
+
+        <h2>Diagnostics</h2>
+        <label class="check-setting" for="diagnostics">
+          <input id="diagnostics" name="diagnostics" type="checkbox">
+          <span>Log anonymous detector timings and state transitions locally.</span>
+        </label>
+
+        <div class="actions">
+          <button type="submit">Save settings</button>
+          <p id="status" role="status" aria-live="polite"></p>
+        </div>
+      </fieldset>
+    </form>
+  </main>
+</body>
+</html>

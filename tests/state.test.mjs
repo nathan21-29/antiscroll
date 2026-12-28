@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import '../shared/settings.js';
+import '../shared/state.js';
+
+const { create, restore, transition, snapshot, nextDeadline } = globalThis.AntiScrollState;
+const { defaults, normalize, wordCounts, durationLimits } = globalThis.AntiScrollSettings;
+const now = 10_000;
+const checkingDeadline = now + 3000;
+
+const observe = (state, kind, at, settings) => transition(state, { type: 'observation', kind }, at, settings);
+const tick = (state, at, settings) => transition(state, { type: 'tick' }, at, settings);
+const activity = (state, at, settings) => transition(state, { type: 'activity' }, at, settings);
+const startFull = (state, at, settings) => transition(state, { type: 'start-full' }, at, settings);
+
+test('settings validate fields independently using positive bounded integer seconds', () => {
+  assert.deepEqual(normalize(), defaults);
+  assert.deepEqual(wordCounts, [10, 15, 25, 50, 100]);
+  assert.deepEqual(normalize({ graceSeconds: 5, waitSeconds: 2, browseSeconds: 7, wordCount: 25, diagnostics: true }), {
+    graceSeconds: 5, waitSeconds: 2, browseSeconds: 7, wordCount: 25, diagnostics: true,
+  });
+  assert.deepEqual(normalize({ graceSeconds: NaN, waitSeconds: '20', browseSeconds: 0, wordCount: 20, diagnostics: 1 }), defaults);
+  assert.deepEqual(normalize({ graceSeconds: durationLimits.max + 1, waitSeconds: 0.5, browseSeconds: Infinity }), defaults);
+  for (const wordCount of wordCounts) assert.equal(normalize({ wordCount }).wordCount, wordCount);
+});
+
+test('checking awaits reliable observations and a confirmed initial zero blocks immediately', () => {
+  const initial = create(now);
+  assert.equal(snapshot(initial, now).mode, 'CHECKING');
+  assert.equal(nextDeadline(initial), checkingDeadline);
+  assert.equal(observe(initial, 'unknown', checkingDeadline - 1), initial);
+  const zero = observe(initial, 'zero', checkingDeadline - 1);
+  assert.equal(snapshot(zero, checkingDeadline - 1).mode, 'BLOCKED');
+  assert.equal(nextDeadline(zero), null);
+  assert.equal(snapshot(observe(zero, 'unknown', checkingDeadline + 1), checkingDeadline + 1).mode, 'BLOCKED');
+});
+
+test('positive then confirmed zero begins grace exactly once; genuine zero activity resets it', () => {
+  const positive = observe(create(now), 'positive', now + 1);
+  assert.equal(snapshot(positive, now + 1).mode, 'DM_UNREAD');
+  assert.equal(nextDeadline(positive), null);
+  assert.equal(activity(positive, now + 2), positive);
+  const graceStart = now + 3;
+  const grace = observe(positive, 'zero', graceStart);
+  assert.equal(grace.dmDeadline, graceStart + 180_000);
+  assert.equal(snapshot(grace, graceStart).mode, 'DM_GRACE');
+  assert.equal(observe(grace, 'zero', graceStart + 1000), grace);
+  const reset = activity(grace, graceStart + 2000);
+  assert.equal(reset.dmDeadline, graceStart + 182_000);
+  assert.equal(snapshot(reset, reset.dmDeadline - 1).mode, 'DM_GRACE');
+  assert.equal(snapshot(reset, reset.dmDeadline).mode, 'BLOCKED');
+  const expired = tick(reset, reset.dmDeadline);
+  assert.equal(expired.dmDeadline, null);
+  assert.equal(activity(expired, reset.dmDeadline + 1), expired);
+  assert.equal(observe(expired, 'zero', reset.dmDeadline + 2), expired);
+});
+
+test('new unread suspends grace with a later zero establishing a new deadline', () => {
+  const first = observe(create(now), 'positive', now + 1);
+  const grace = observe(first, 'zero', now + 2);
+  const nextPositive = observe(grace, 'positive', now + 1000);
+  assert.equal(nextPositive.dmDeadline, null);
+  assert.equal(snapshot(nextPositive, now + 200_000).mode, 'DM_UNREAD');
+  const secondGrace = observe(nextPositive, 'zero', now + 200_001);
+  assert.equal(secondGrace.dmDeadline, now + 380_001);
+});
+
+test('unknown has one bounded shared fallback anchored to checking completion', () => {
+  const settings = { graceSeconds: 5 };
+  const initial = create(now);
+  const temporary = tick(initial, checkingDeadline, settings);
+  assert.equal(snapshot(temporary, checkingDeadline).mode, 'TEMP_DM');
+  assert.equal(nextDeadline(temporary), checkingDeadline + 5000);
+  assert.equal(observe(temporary, 'unknown', checkingDeadline + 1000, settings), temporary);
+  assert.equal(activity(temporary, checkingDeadline + 1999, settings), temporary);
+  const expiry = temporary.dmDeadline;
+  assert.equal(snapshot(temporary, expiry).mode, 'BLOCKED');
+  const expired = tick(temporary, expiry, settings);
+  assert.equal(nextDeadline(expired), null);
+  assert.equal(observe(expired, 'unknown', expiry + 1, settings), expired);
+  assert.equal(observe(expired, 'unknown', expiry + 5000, settings), expired);
+  const restored = restore(JSON.parse(JSON.stringify(expired)), expiry + 6000, settings);
+  assert.equal(snapshot(restored, expiry + 6000).mode, 'BLOCKED');
+  assert.equal(observe(restored, 'unknown', expiry + 6001, settings), restored);
+  assert.equal(tick(initial, expiry + 1, settings).dmMode, 'BLOCKED');
+});
+
+test('temporary fallback distinguishes a reliable positive and confirmed zero', () => {
+  const temporary = tick(create(now), checkingDeadline);
+  const zero = observe(temporary, 'zero', checkingDeadline + 1);
+  assert.equal(zero.dmMode, 'BLOCKED');
+  const positive = observe(temporary, 'positive', checkingDeadline + 1);
+  assert.equal(positive.dmMode, 'DM_UNREAD');
+  const grace = observe(positive, 'zero', checkingDeadline + 2);
+  assert.equal(grace.dmMode, 'DM_GRACE');
+  assert.equal(grace.dmDeadline, checkingDeadline + 2 + 180_000);
+});
+
+test('loss of reliable unread evidence is bounded and unknown during grace preserves its deadline', () => {
+  const positive = observe(create(now), 'positive', now + 1);
+  const fallback = observe(positive, 'unknown', now + 2);
+  assert.equal(fallback.dmMode, 'TEMP_DM');
+  assert.equal(fallback.dmDeadline, now + 2 + 180_000);
+  assert.equal(observe(fallback, 'unknown', now + 2000), fallback);
+  const grace = observe(positive, 'zero', now + 2);
+  const unknownGrace = observe(grace, 'unknown', now + 3);
+  assert.equal(unknownGrace.dmMode, 'DM_GRACE');
+  assert.equal(unknownGrace.dmDeadline, grace.dmDeadline);
+  assert.equal(activity(unknownGrace, now + 4), unknownGrace);
+  const knownGrace = observe(unknownGrace, 'zero', now + 5);
+  assert.equal(knownGrace.dmDeadline, grace.dmDeadline);
+  assert.equal(activity(knownGrace, now + 6).dmDeadline, now + 6 + 180_000);
+});
+
+test('full browsing has precedence through its fixed deadline while independent DM state evolves', () => {
+  const blocked = observe(create(now), 'zero', now + 1);
+  const full = startFull(blocked, now + 2, { browseSeconds: 60, graceSeconds: 5 });
+  assert.equal(snapshot(full, now + 2).mode, 'FULL');
+  const deadline = now + 2 + 60_000;
+  assert.equal(full.fullDeadline, deadline);
+  assert.equal(startFull(full, now + 1000), full);
+  const positive = observe(full, 'positive', now + 3000);
+  assert.equal(snapshot(positive, now + 3000).mode, 'FULL');
+  assert.equal(snapshot(positive, now + 3000).dmMode, 'DM_UNREAD');
+  const grace = observe(positive, 'zero', now + 4000, { graceSeconds: 5 });
+  assert.equal(nextDeadline(grace), now + 9000);
+  const result = tick(grace, now + 9000);
+  assert.equal(snapshot(result, now + 9000).mode, 'FULL');
+  assert.equal(nextDeadline(result), deadline);
+  assert.equal(snapshot(result, deadline).mode, 'BLOCKED');
+  assert.equal(tick(result, deadline).fullDeadline, null);
+  assert.equal(snapshot(positive, deadline).mode, 'DM_UNREAD');
+});
+
+test('restart restores original active finite deadlines and revalidates indefinite unread grants', () => {
+  const temporary = tick(create(now), checkingDeadline);
+  const full = startFull(temporary, checkingDeadline + 1);
+  const at = checkingDeadline + 1000;
+  const restored = restore(JSON.parse(JSON.stringify(full)), at);
+  assert.equal(restored.fullDeadline, full.fullDeadline);
+  assert.equal(restored.dmDeadline, full.dmDeadline);
+  assert.equal(snapshot(restored, at).mode, 'FULL');
+  const afterDm = restore(restored, full.dmDeadline);
+  assert.equal(afterDm.dmDeadline, null);
+  assert.equal(afterDm.fullDeadline, full.fullDeadline);
+  assert.equal(restore(afterDm, full.fullDeadline).fullDeadline, null);
+
+  const positive = observe(full, 'positive', at);
+  const rechecking = restore(positive, at + 1);
+  assert.equal(rechecking.dmMode, 'CHECKING');
+  assert.equal(rechecking.checkingDeadline, at + 1 + 3000);
+  assert.equal(rechecking.unread, 'unknown');
+  assert.equal(rechecking.fullDeadline, full.fullDeadline);
+  assert.equal(snapshot(observe(rechecking, 'zero', at + 2), at + 2).dmMode, 'BLOCKED');
+});
+
+test('restoring checking retains its initial deadline, and restoring grace retains the original deadline', () => {
+  const initial = create(now);
+  const restarted = restore(initial, now + 1000);
+  assert.equal(restarted.checkingDeadline, checkingDeadline);
+  const delayed = restore(restarted, checkingDeadline + 2000, { graceSeconds: 5 });
+  assert.equal(delayed.dmDeadline, checkingDeadline + 5000);
+
+  const grace = observe(observe(initial, 'positive', now + 1), 'zero', now + 2);
+  const restored = restore(grace, now + 5000, { graceSeconds: 1 });
+  assert.equal(restored.dmDeadline, grace.dmDeadline);
+  assert.equal(snapshot(restored, now + 5000).mode, 'DM_GRACE');
+  assert.equal(restore(restored, grace.dmDeadline).dmMode, 'BLOCKED');
+});
+
+test('malformed persisted state and a detected clock rollback close existing grants', () => {
+  const full = startFull(observe(create(now), 'positive', now + 10), now + 20);
+  const rolledBack = restore(full, now);
+  assert.equal(snapshot(rolledBack, now).mode, 'BLOCKED');
+  assert.equal(snapshot(full, now).mode, 'BLOCKED');
+  assert.equal(snapshot(tick(full, now), now).mode, 'BLOCKED');
+  assert.equal(snapshot(restore({ ...full, fullDeadline: Infinity }, now + 50), now + 50).mode, 'BLOCKED');
+  assert.equal(snapshot(restore({ ...full, fullDeadline: now + 10_000_000 }, now + 50), now + 50).mode, 'BLOCKED');
+  assert.equal(snapshot(restore(null, now), now).mode, 'CHECKING');
+});
+
+test('session reset invalidates all grants and creates a distinct checking episode', () => {
+  const full = startFull(observe(create(now), 'positive', now + 1), now + 2);
+  const reset = transition(full, { type: 'reset' }, now + 5);
+  assert.deepEqual(reset, create(now + 5));
+});

@@ -1,0 +1,254 @@
+(() => {
+  "use strict";
+
+  const gate = AntiScrollGate;
+  const unread = AntiScrollUnreadSession;
+  const modes = new Set(["CHECKING", "BLOCKED", "DM_UNREAD", "DM_GRACE", "TEMP_DM", "FULL"]);
+  const timedModes = new Set(["DM_GRACE", "TEMP_DM", "FULL"]);
+  let access = null;
+  let instance = null;
+  let revision = -1;
+  let active = true;
+  let awaiting = true;
+  let deadlineTimer;
+  let retryTimer;
+  let retryCount = 0;
+  let requestSerial = 0;
+  const buffered = new Map();
+  let localDeadline = null;
+  let monotonicDeadline = null;
+  let deadlineExpired = false;
+  let root = document.documentElement;
+  let pathname = location.pathname;
+  let current = unread.getCurrent();
+
+  async function send(type, fields = {}) {
+    if (!current) return Promise.resolve(null);
+    return browser.runtime.sendMessage({ type: `antiscroll:${type}`, documentId: current.documentId,
+      sequence: current.sequence, ...fields });
+  }
+
+  const challenge = gate.mountChallenge({
+    start: () => send("challenge-start"),
+    cancel: id => send("challenge-cancel", { id }),
+    submit: (id, input) => send("challenge-submit", { id, input }),
+  });
+
+  function cover(message) {
+    gate.cover(message);
+  }
+
+  const navigation = AntiScrollNavigation.create({
+    cover: () => cover("This page is outside your DM access."),
+    navigate: path => location.replace(path),
+    onRouteChange: () => {
+      if (!revalidateDocument()) reconcile();
+    },
+  });
+
+  function checking() {
+    challenge.setAvailable(false);
+    gate.setRecovery(null);
+    cover("Waiting for the unread-message check.");
+  }
+
+  function beginRevalidation(message) {
+    awaiting = true;
+    requestSerial += 1;
+    buffered.clear();
+    clearTimeout(deadlineTimer);
+    clearTimeout(retryTimer);
+    retryCount = 0;
+    challenge.setAvailable(false);
+    gate.setRecovery(null);
+    cover(message ?? "Waiting for the unread-message check.");
+  }
+
+  function revalidateDocument() {
+    if (!active) return false;
+    const rootChanged = root !== document.documentElement;
+    if (!rootChanged && pathname === location.pathname) return false;
+    root = document.documentElement;
+    pathname = location.pathname;
+    beginRevalidation();
+    if (rootChanged) navigation.reset();
+    const before = requestSerial;
+    unread.reconcile();
+    current = unread.getCurrent();
+    if (requestSerial === before) sync();
+    return true;
+  }
+
+  function remainingTime() {
+    return Math.min(access.deadline - Date.now(), monotonicDeadline - performance.now());
+  }
+
+  function reconcile() {
+    clearTimeout(deadlineTimer);
+    if (revalidateDocument()) return;
+    if (!active || awaiting || !access) {
+      checking();
+      return;
+    }
+    if (timedModes.has(access.mode) && (deadlineExpired || remainingTime() <= 0)) {
+      challenge.setAvailable(false);
+      gate.setRecovery(null);
+      cover("Your access window has ended.");
+      navigation.reconcile({ ...access, mode: "BLOCKED", deadline: null });
+      if (!deadlineExpired) {
+        deadlineExpired = true;
+        sync();
+      }
+      return;
+    }
+    if (timedModes.has(access.mode)) {
+      deadlineTimer = setTimeout(reconcile, Math.max(0, remainingTime()));
+    }
+    if (access.mode === "CHECKING") {
+      navigation.reconcile(access);
+      checking();
+    } else if (access.mode === "BLOCKED") {
+      navigation.reconcile(access);
+      gate.setRecovery(null);
+      cover("Take a moment before choosing to browse Instagram.");
+      challenge.setAvailable(true);
+    } else if (navigation.reconcile(access)) {
+      challenge.setAvailable(false);
+      gate.setRecovery(null);
+      gate.reveal();
+    } else {
+      cover("This page is outside your DM access.");
+      challenge.setAvailable(true);
+      gate.setRecovery(navigation.heldMediaRecoveryPath() ? recoverHeldMedia : null);
+    }
+  }
+
+  function recoverHeldMedia() {
+    if (!active || awaiting || !access ||
+        (timedModes.has(access.mode) && (deadlineExpired || remainingTime() <= 0))) return;
+    const path = navigation.heldMediaRecoveryPath();
+    if (!path) return;
+    if (location.pathname === path && !location.search) location.reload();
+    else location.replace(path);
+  }
+
+  function validAccess(message) {
+    const snapshot = message?.snapshot;
+    return message?.type === "antiscroll:access" && typeof message.instance === "string" &&
+      Number.isSafeInteger(message.revision) && message.revision >= 0 && modes.has(snapshot?.mode) &&
+      (timedModes.has(snapshot.mode) ? Number.isFinite(snapshot.deadline) : snapshot.deadline === null);
+  }
+
+  function applyAccess(message) {
+    if (instance === message.instance && message.revision < revision) return;
+    const deadline = message.snapshot.deadline;
+    if (deadline !== localDeadline) {
+      localDeadline = deadline;
+      monotonicDeadline = deadline === null ? null : performance.now() + Math.max(0, deadline - Date.now());
+      deadlineExpired = false;
+    }
+    instance = message.instance;
+    revision = message.revision;
+    access = message.snapshot;
+    awaiting = false;
+    reconcile();
+  }
+
+  function acceptBroadcast(message) {
+    if (!validAccess(message)) return;
+    if (awaiting) {
+      const previous = buffered.get(message.instance);
+      if (!previous || message.revision >= previous.revision) buffered.set(message.instance, message);
+      return;
+    }
+    if (message.instance !== instance) {
+      // A restarted background has its own revision sequence. Obtain a fresh
+      // handshake before accepting a different instance's access decision.
+      beginRevalidation();
+      sync();
+      return;
+    }
+    applyAccess(message);
+  }
+
+  function scheduleRetry() {
+    clearTimeout(retryTimer);
+    if (!active || retryCount >= 3) return;
+    retryTimer = setTimeout(sync, 250 * 2 ** retryCount++);
+  }
+
+  function syncFailed(attempt) {
+    if (!active || attempt !== requestSerial) return;
+    if (!awaiting) beginRevalidation();
+    scheduleRetry();
+  }
+
+  function sync() {
+    if (!active || !current) return;
+    clearTimeout(retryTimer);
+    const attempt = ++requestSerial;
+    const { sequence, kind, source, observedAt, decisionLatencyMs, nativeLeaseUntil } = current;
+    // Include the current ordered observation in each handshake so a newly
+    // restarted background can safely register the document again.
+    send("hello", { sequence, kind, source, ...(nativeLeaseUntil !== undefined ? { nativeLeaseUntil } : {}),
+      reliableAt: performance.timeOrigin + observedAt - (source === "graphql" ? decisionLatencyMs : 0) })
+      .then(message => {
+        if (!active || attempt !== requestSerial || revalidateDocument()) return;
+        if (!validAccess(message)) {
+          syncFailed(attempt);
+          return;
+        }
+        // A newer broadcast may arrive while the hello is being processed.
+        // It belongs to this validation only after the hello confirms the
+        // same background instance and an equal or later state revision.
+        const newer = buffered.get(message.instance);
+        const accepted = newer && newer.revision >= message.revision ? newer : message;
+        buffered.clear();
+        if (accepted.instance === instance && accepted.revision < revision) {
+          syncFailed(attempt);
+          return;
+        }
+        retryCount = 0;
+        applyAccess(accepted);
+      }, () => syncFailed(attempt));
+  }
+
+  browser.runtime.onMessage.addListener((message, sender) => {
+    if (sender.id !== browser.runtime.id || message?.documentId !== current?.documentId || !active) return;
+    if (revalidateDocument()) return;
+    if (message.type === "antiscroll:access") acceptBroadcast(message);
+    if (message.type === "antiscroll:route-changed") reconcile();
+    if (message.type === "antiscroll:challenge-invalidated") challenge.reset();
+  });
+
+  unread.subscribe(result => {
+    current = result;
+    if (!revalidateDocument()) sync();
+  });
+
+  const rootObserver = new MutationObserver(() => {
+    revalidateDocument();
+  });
+  rootObserver.observe(document, { childList: true });
+
+  window.addEventListener("pagehide", () => {
+    active = false;
+    beginRevalidation();
+    navigation.reset();
+    send("pagehide").catch(() => {});
+  });
+  window.addEventListener("pageshow", () => {
+    if (active) return;
+    active = true;
+    beginRevalidation();
+    if (!revalidateDocument()) sync();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) challenge.reset();
+    else if (active) {
+      unread.reconcile();
+      reconcile();
+      sync();
+    }
+  });
+})();

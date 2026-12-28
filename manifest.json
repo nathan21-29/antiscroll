@@ -1,0 +1,58 @@
+{
+  "manifest_version": 2,
+  "name": "AntiScroll",
+  "version": "0.1.0",
+  "description": "A lightweight Instagram access gate for Zen Browser.",
+  "permissions": [
+    "https://www.instagram.com/*",
+    "https://instagram.com/*",
+    "webRequest",
+    "webRequestBlocking",
+    "storage",
+    "alarms",
+    "webNavigation"
+  ],
+  "background": {
+    "scripts": [
+      "shared/unread.js",
+      "shared/graphql.js",
+      "background.js",
+      "shared/settings.js",
+      "shared/state.js",
+      "shared/challenge.js",
+      "authorization.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.instagram.com/*",
+        "https://instagram.com/*"
+      ],
+      "css": ["content/styles.css"],
+      "js": [
+        "content/gate.js",
+        "content/detection.js",
+        "shared/observation.js",
+        "content/observation-session.js",
+        "shared/routes.js",
+        "content/navigation.js",
+        "shared/challenge.js",
+        "content/challenge.js",
+        "content/controller.js"
+      ],
+      "css_origin": "user",
+      "all_frames": false,
+      "run_at": "document_start"
+    }
+  ],
+  "options_ui": {
+    "page": "options/index.html",
+    "open_in_tab": true
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "antiscroll@local"
+    }
+  }
+}
