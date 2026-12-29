@@ -3,6 +3,16 @@
   "name": "AntiScroll",
   "version": "0.1.0",
   "description": "A lightweight Instagram access gate for Zen Browser.",
+  "icons": {
+    "16": "assets/lock.svg",
+    "32": "assets/lock.svg",
+    "48": "assets/lock.svg",
+    "96": "assets/lock.svg"
+  },
+  "browser_action": {
+    "default_title": "AntiScroll settings",
+    "default_icon": "assets/lock.svg"
+  },
   "permissions": [
     "https://www.instagram.com/*",
     "https://instagram.com/*",

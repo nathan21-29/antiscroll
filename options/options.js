@@ -9,6 +9,24 @@
     .map(name => document.getElementById(name));
   const wordCount = document.getElementById("wordCount");
   const diagnostics = document.getElementById("diagnostics");
+  const sectionLinks = [...document.querySelectorAll(".section-nav a")];
+  const pageTitle = document.getElementById("page-title");
+  const settingsPane = document.getElementById("settings-pane");
+
+  // Each category has its own pane, while all settings belong to the same form.
+  function updateCurrentSection() {
+    const current = sectionLinks.find(link => link.hash === location.hash) ?? sectionLinks[0];
+    for (const link of sectionLinks) {
+      const selected = link === current;
+      document.getElementById(link.hash.slice(1)).hidden = !selected;
+      if (selected) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    }
+    pageTitle.textContent = current.textContent.trim();
+    settingsPane.scrollTop = 0;
+  }
+  updateCurrentSection();
+  window.addEventListener("hashchange", updateCurrentSection);
 
   for (const field of durationFields) {
     field.min = durationLimits.min;
@@ -34,6 +52,16 @@
     return Number.isSafeInteger(value) && value >= durationLimits.min && value <= durationLimits.max;
   }
 
+  function focusInvalid(field) {
+    field.setAttribute("aria-invalid", "true");
+    const section = field.closest("section");
+    if (section.hidden) {
+      history.replaceState(null, "", `#${section.id}`);
+      updateCurrentSection();
+    }
+    field.focus();
+  }
+
   function populate(settings) {
     for (const field of durationFields) field.value = settings[field.name];
     wordCount.value = settings.wordCount;
@@ -41,8 +69,9 @@
   }
 
   form.addEventListener("input", event => {
+    const wasInvalid = event.target.getAttribute("aria-invalid") === "true";
     event.target.removeAttribute("aria-invalid");
-    if (!status.classList.contains("error")) showStatus("");
+    if (wasInvalid || !status.classList.contains("error")) showStatus("");
   });
 
   form.addEventListener("submit", async event => {
@@ -53,14 +82,12 @@
     wordCount.removeAttribute("aria-invalid");
     const invalidField = durationFields.find(field => !validDuration(field));
     if (invalidField) {
-      invalidField.setAttribute("aria-invalid", "true");
-      invalidField.focus();
+      focusInvalid(invalidField);
       showStatus(`Choose a whole number of seconds between ${durationLimits.min} and ${durationLimits.max}.`, true);
       return;
     }
     if (!wordCounts.includes(Number(wordCount.value))) {
-      wordCount.setAttribute("aria-invalid", "true");
-      wordCount.focus();
+      focusInvalid(wordCount);
       showStatus("Choose one of the available typing word counts.", true);
       return;
     }

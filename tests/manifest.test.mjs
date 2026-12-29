@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 
 const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'));
 
-test('gate assets run at document_start on top-level Instagram pages', async () => {
+test('gate assets run at document_start on top-level Instagram pages', () => {
   assert.equal(manifest.manifest_version, 2);
   const content = manifest.content_scripts.find((entry) => entry.js?.includes('content/gate.js'));
   assert.ok(content, 'gate content script is registered');
@@ -29,12 +30,9 @@ test('gate assets run at document_start on top-level Instagram pages', async () 
     'https://www.instagram.com/*',
     'https://instagram.com/*',
   ]);
-  for (const path of [...content.css, ...content.js]) {
-    await access(new URL(`../${path}`, import.meta.url));
-  }
 });
 
-test('host access stays scoped to Instagram and permissions support observation and authorization', async () => {
+test('host access stays scoped to Instagram and permissions support observation and authorization', () => {
   assert.deepEqual(manifest.permissions, [
     'https://www.instagram.com/*',
     'https://instagram.com/*',
@@ -49,14 +47,43 @@ test('host access stays scoped to Instagram and permissions support observation 
     'shared/unread.js', 'shared/graphql.js', 'background.js', 'shared/settings.js',
     'shared/state.js', 'shared/challenge.js', 'authorization.js',
   ]);
-  for (const path of manifest.background.scripts) {
-    await access(new URL(`../${path}`, import.meta.url));
-  }
 });
 
-test('settings page is accessible through the extension options', async () => {
+test('settings page is accessible through the extension options', () => {
   assert.equal(manifest.options_ui.page, 'options/index.html');
-  await access(new URL(`../${manifest.options_ui.page}`, import.meta.url));
+  assert.equal(manifest.options_ui.open_in_tab, true);
+  assert.equal(manifest.browser_action.default_title, 'AntiScroll settings');
+  assert.equal(manifest.browser_action.default_popup, undefined);
+});
+
+test('the add-on, toolbar and settings favicon share the bundled lock icon', async () => {
+  const iconPath = manifest.browser_action.default_icon;
+  assert.equal(iconPath, 'assets/lock.svg');
+  for (const size of ['16', '32', '48', '96']) assert.equal(manifest.icons[size], iconPath);
+  const icon = await readFile(new URL(`../${iconPath}`, import.meta.url), 'utf8');
+  assert.match(icon, /<svg\b[^>]*viewBox="0 0 64 64"/);
+  const options = await readFile(new URL(`../${manifest.options_ui.page}`, import.meta.url), 'utf8');
+  assert.match(options, /<link\s+rel="icon"[^>]*href="\.\.\/assets\/lock\.svg"/);
+});
+
+test('toolbar click opens the options page without changing observation', async () => {
+  const source = await readFile(new URL('../background.js', import.meta.url), 'utf8');
+  let click;
+  let opened = 0;
+  let observing = 0;
+  runInNewContext(source, {
+    browser: {
+      browserAction: { onClicked: { addListener: listener => { click = listener; } } },
+      runtime: { openOptionsPage: () => { opened++; return Promise.resolve(); } },
+      webRequest: {},
+    },
+    AntiScrollGraphQL: { observe: () => { observing++; } },
+    AntiScrollUnread: { classifyGraphQL() {} },
+  });
+  assert.equal(observing, 1);
+  assert.equal(typeof click, 'function');
+  click();
+  assert.equal(opened, 1);
 });
 
 test('Firefox data consent metadata declares the local-only data practice', () => {

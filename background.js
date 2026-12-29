@@ -1,6 +1,12 @@
 (() => {
   "use strict";
 
+  browser.browserAction.onClicked.addListener(() => {
+    browser.runtime.openOptionsPage().catch(() => {
+      // The browser can reject opening a page while the extension shuts down.
+    });
+  });
+
   AntiScrollGraphQL.observe(browser.webRequest, AntiScrollUnread.classifyGraphQL, observation => {
     const { tabId, documentId, requestStartedAt, result } = observation;
     // Target the originating document, not merely its tab/frame. A response

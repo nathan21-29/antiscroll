@@ -20,8 +20,8 @@ The ZIP is an unsigned local beta archive. AntiScroll does not currently have a 
 
 ## Change the settings
 
-1. Open `about:addons` in Zen.
-2. Find AntiScroll and open its **Options** or **Preferences** page.
+1. Click **AntiScroll settings** in Zen's extensions menu. You can pin AntiScroll to the toolbar for direct access.
+2. Alternatively, open `about:addons`, find AntiScroll and choose **Options** or **Preferences**.
 3. Set the DM grace period, override wait, browsing window, or typing challenge length, then save.
 
 Defaults are a **3-minute DM grace period**, a **30-second override wait**, a **5-minute browsing window**, and **15 words** in the typing challenge. The allowed challenge lengths are **10, 15, 25, 50, or 100 words**. Duration settings accept whole seconds from 1 through 3,600.

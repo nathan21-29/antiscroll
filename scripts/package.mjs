@@ -9,6 +9,7 @@ const manifestPath = path.join(root, "manifest.json");
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 const productionFiles = [
   "manifest.json",
+  "assets/lock.svg",
   "assets/montserrat-latin.woff2",
   "assets/Montserrat-OFL.txt",
   "background.js",
@@ -53,11 +54,13 @@ for (const file of productionFiles) {
 if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(manifest.version ?? "")) fail("manifest version is missing or invalid");
 if (manifest.manifest_version !== 2) fail("expected a Firefox Manifest V2 add-on");
 
+const toolbarIcon = manifest.browser_action?.default_icon;
 const manifestReferences = [
   ...(manifest.background?.scripts ?? []),
   ...(manifest.content_scripts ?? []).flatMap(script => [...(script.js ?? []), ...(script.css ?? [])]),
   manifest.options_ui?.page,
   manifest.icons && Object.values(manifest.icons),
+  typeof toolbarIcon === "string" ? toolbarIcon : Object.values(toolbarIcon ?? {}),
   ...(manifest.web_accessible_resources ?? []),
 ].flat(2).filter(Boolean);
 for (const reference of manifestReferences) {

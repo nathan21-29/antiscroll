@@ -61,6 +61,9 @@ class FakeNode {
     this.textContent = '';
     this.selectionStart = 0;
     this.value = '';
+    this.readOnly = false;
+    this.disabled = false;
+    this.hidden = false;
     this.scrollTop = 0;
     this.scrollLeft = 0;
     this.clientWidth = 400;
@@ -124,13 +127,20 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
   const panel = new FakeNode('section', root);
   const challenge = createChallenge({ wordCount, waitMs: 30_000, now: 1_000 });
   const calls = [];
+  const challenges = [];
+  let starts = 0;
+  let now = 1_000;
   const handlers = {
-    start() { calls.push(['start']); return challenge; },
+    start() {
+      calls.push(['start']);
+      const next = starts++ ? createChallenge({ wordCount, waitMs: 30_000, now }) : challenge;
+      challenges.push(next);
+      return next;
+    },
     cancel(id) { calls.push(['cancel', id]); },
     submit(id, input) { calls.push(['submit', id, input]); return true; },
     ...callbacks,
   };
-  let now = 1_000;
   let timer = null;
   const context = vm.createContext({
     AntiScrollChallenge: globalThis.AntiScrollChallenge,
@@ -147,7 +157,7 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
   vm.runInContext(uiSource, context);
   const api = context.AntiScrollChallengeUI.mount(panel, handlers);
   return {
-    api, challenge, calls, root, window,
+    api, challenge, challenges, calls, root, window,
     continueButton: panel.find(node => node.textContent === 'Continue anyway'),
     startButton: panel.find(node => node.textContent === 'Start browsing'),
     cancelButton: panel.find(node => node.textContent === 'Cancel'),
@@ -196,13 +206,71 @@ test('challenge UI requires correct typing, elapsed wait, and an explicit start 
   assert.equal(ui.startButton.disabled, false);
   assert.equal(ui.calls.length, 1, 'timer and typing alone never submit');
   await ui.input.dispatch('compositionstart');
-  assert.equal(ui.startButton.disabled, true);
+  assert.equal(ui.startButton.disabled, false, 'completed input ignores further composition');
   await ui.input.dispatch('compositionend');
   assert.equal(ui.startButton.disabled, false);
   await ui.startButton.dispatch('click');
   assert.deepEqual(ui.calls, [['start'], ['submit', ui.challenge.id, correct]]);
   assert.equal(ui.container.hidden, true);
   assert.equal(ui.timerActive(), false);
+});
+
+test('exact completion locks typing while waiting, and cancellation starts a fresh editable challenge', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  assert.equal(Boolean(ui.input.readOnly), false);
+  assert.equal(ui.caret.hidden, false);
+
+  ui.input.value = ui.challenge.prompt.slice(0, -1);
+  await ui.input.dispatch('input');
+  assert.equal(Boolean(ui.input.readOnly), false, 'corrections remain available before completion');
+  ui.input.value = ui.challenge.prompt;
+  await ui.input.dispatch('input');
+  assert.equal(ui.input.readOnly, true);
+  assert.equal(ui.caret.hidden, true);
+  await ui.input.dispatch('blur');
+  assert.equal(ui.warnings.getAttribute('aria-hidden'), 'true', 'completed input needs no focus warning');
+  assert.equal(ui.startButton.disabled, true, 'the wait still applies');
+  assert.equal(ui.cancelButton.disabled, false);
+  assert.equal(ui.feedback.textContent, 'Typing complete. Finish waiting.');
+  assert.equal((await ui.input.dispatch('beforeinput', { inputType: 'deleteContentBackward' })).prevented, true);
+  ui.input.value = '';
+  await ui.input.dispatch('input');
+  assert.equal(ui.input.value, ui.challenge.prompt, 'unexpected edits cannot undo completion');
+  ui.advance(ui.challenge.readyAt);
+  assert.equal(ui.startButton.disabled, false);
+  assert.deepEqual(ui.calls, [['start']], 'completion never submits automatically');
+
+  await ui.cancelButton.dispatch('click');
+  assert.deepEqual(ui.calls, [['start'], ['cancel', ui.challenge.id]]);
+  assert.equal(Boolean(ui.input.readOnly), false);
+  assert.equal(ui.caret.hidden, false);
+  assert.equal(ui.input.value, '');
+  await ui.continueButton.dispatch('click');
+  assert.notEqual(ui.challenges[1].id, ui.challenge.id);
+  assert.equal(ui.challenges[1].readyAt, ui.challenge.readyAt + 30_000);
+  assert.equal(Boolean(ui.input.readOnly), false);
+  assert.equal(ui.caret.hidden, false);
+  assert.equal(ui.startButton.disabled, true);
+});
+
+test('composition must finish before exact text can lock the challenge', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  ui.advance(ui.challenge.readyAt);
+  await ui.input.dispatch('compositionstart');
+  ui.input.value = ui.challenge.prompt;
+  await ui.input.dispatch('input');
+  assert.equal(ui.input.readOnly, false);
+  assert.equal(ui.caret.hidden, false);
+  assert.equal(ui.startButton.disabled, true);
+  await ui.input.dispatch('compositionend');
+  assert.equal(ui.input.readOnly, true);
+  assert.equal(ui.caret.hidden, true);
+  assert.equal(ui.startButton.disabled, false);
+  assert.deepEqual(ui.calls, [['start']]);
 });
 
 test('active challenge centers the current character horizontally and remeasures on resize', async () => {
@@ -213,8 +281,10 @@ test('active challenge centers the current character horizontally and remeasures
   assert.equal(getEventListeners(ui.window, 'resize').length, 1);
   const chars = ui.track.children;
   chars.forEach((char, index) => { char.offsetLeft = index * 12; char.offsetWidth = 12; });
-  ui.input.value = ui.challenge.prompt.slice(0, 30);
+  ui.input.value = '?' + ui.challenge.prompt.slice(1, 30);
   await ui.input.dispatch('input');
+  assert.match(chars[0].className, /challenge-error/);
+  assert.match(chars[30].className, /challenge-current/);
   ui.window.dispatchEvent(new Event('resize'));
   assert.equal(ui.track.style.transform, 'translate3d(-366px, 0, 0)');
   chars.forEach((char, index) => { char.offsetLeft = index * 20; char.offsetWidth = 20; });
@@ -225,6 +295,11 @@ test('active challenge centers the current character horizontally and remeasures
   await ui.input.dispatch('selectionchange');
   assert.equal(ui.track.style.transform, 'translate3d(-50px, 0, 0)');
   assert.match(chars[2].className, /challenge-current/);
+  assert.doesNotMatch(chars[30].className, /challenge-current/);
+  ui.input.selectionStart = 0;
+  await ui.input.dispatch('selectionchange');
+  assert.match(chars[0].className, /challenge-error/);
+  assert.match(chars[0].className, /challenge-current/);
   await ui.cancelButton.dispatch('click');
   assert.equal(getEventListeners(ui.window, 'resize').length, 0);
   assert.equal(ui.track.children.length, 0);
@@ -251,10 +326,14 @@ test('extra characters stay on the tape and the caret follows their measured wid
   await ui.input.dispatch('selectionchange');
   assert.equal(ui.track.style.transform, 'translate3d(-504px, 0, 0)');
   assert.equal(ui.caret.style.width, '8px');
+  ui.advance(ui.challenge.readyAt);
+  assert.equal(ui.startButton.disabled, true);
+  assert.match(ui.feedback.textContent, /Remove the extra text/);
   ui.input.value = target;
   await ui.input.dispatch('input');
   assert.equal(ui.extra.children.length, 0);
-  assert.equal(ui.startButton.disabled, true);
+  assert.equal(ui.startButton.disabled, false);
+  assert.equal(ui.feedback.textContent, 'Ready to start browsing.');
 });
 
 test('paste and drop are prevented, wait-first completion still requires typing, and cancellation resets UI', async () => {
@@ -271,9 +350,11 @@ test('paste and drop are prevented, wait-first completion still requires typing,
 
   ui.advance(ui.challenge.readyAt);
   assert.equal(ui.startButton.disabled, true);
+  assert.equal(ui.input.readOnly, false);
   ui.input.value = ui.challenge.prompt;
   await ui.input.dispatch('input');
   assert.equal(ui.startButton.disabled, false);
+  assert.equal(ui.input.readOnly, true);
   await ui.cancelButton.dispatch('click');
   assert.deepEqual(ui.calls, [['start'], ['cancel', ui.challenge.id]]);
   assert.equal(ui.input.value, '');
@@ -328,35 +409,6 @@ test('synthetic button clicks and inserted text cannot complete the challenge', 
   assert.deepEqual(ui.calls, [['start']]);
   await ui.startButton.dispatch('click');
   assert.deepEqual(ui.calls, [['start'], ['submit', ui.challenge.id, ui.challenge.prompt]]);
-});
-
-test('correcting earlier words follows the caret and overlong input explains the extra text', async () => {
-  const ui = createUIHarness({}, 100);
-  ui.api.setAvailable(true);
-  await ui.continueButton.dispatch('click');
-  const correct = ui.challenge.prompt;
-  const typed = correct.slice(0, -1);
-  ui.input.value = '?' + typed.slice(1);
-  await ui.input.dispatch('input');
-  const chars = ui.track.children;
-  assert.match(chars[0].className, /challenge-error/);
-  assert.match(chars[typed.length].className, /challenge-current/);
-
-  ui.input.selectionStart = 0;
-  await ui.input.dispatch('selectionchange');
-  assert.match(chars[0].className, /challenge-current/);
-  assert.doesNotMatch(chars[typed.length].className, /challenge-current/);
-
-  ui.input.value = correct + ' extra';
-  await ui.input.dispatch('input');
-  ui.advance(ui.challenge.readyAt);
-  assert.equal(ui.startButton.disabled, true);
-  assert.match(ui.feedback.textContent, /Remove the extra text/);
-
-  ui.input.value = correct;
-  await ui.input.dispatch('input');
-  assert.equal(ui.startButton.disabled, false);
-  assert.equal(ui.feedback.textContent, 'Ready to start browsing.');
 });
 
 test('typing updates word progress and accuracy while the keymap reacts to presses', async () => {
@@ -459,7 +511,7 @@ test('progress and accuracy remain correct after edits, deletions and extra char
   await ui.continueButton.dispatch('click');
   const target = ui.challenge.prompt;
   const states = [target.slice(0, 18), target.slice(0, 6) + '?' + target.slice(7, 18),
-    target.slice(0, 5), '?' + target.slice(1, 30), target.slice(0, 30), target,
+    target.slice(0, 5), '?' + target.slice(1, 30), target.slice(0, 30),
     target + ' xyz', target.slice(0, -3), target.slice(0, -1) + '?', target];
   for (const value of states) {
     ui.input.value = value;

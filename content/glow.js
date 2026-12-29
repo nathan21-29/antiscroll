@@ -12,6 +12,12 @@
   const fallbackDrawRate = 30;
   const pressureDrawRate = 60;
   const stride = 5;
+  const strokeLifetime = 650;
+  const strokeRadius = 0.32;
+  const strokeTravel = 0.14;
+  const strokeCount = 3;
+  const strokeMergeMs = 90;
+  const pointerTimeout = 120;
 
   // Use whole display callbacks for even spacing. Measure the delivered
   // cadence periodically, and only reduce quality after sustained misses.
@@ -173,7 +179,18 @@
     attribute vec2 appearance;
     uniform vec4 rotation;
     uniform float pixelRatio;
+    uniform vec4 stroke0;
+    uniform vec4 stroke1;
+    uniform vec4 stroke2;
+    uniform vec3 strokeWeights;
     varying float opacity;
+    vec2 scatter(vec2 point, vec4 stroke, float weight) {
+      vec2 path = stroke.zw - stroke.xy;
+      float along = clamp(dot(point - stroke.xy, path) / max(dot(path, path), 0.000001), 0.0, 1.0);
+      vec2 away = point - (stroke.xy + path * along);
+      float distance = length(away);
+      return away / max(distance, 0.025) * (1.0 - smoothstep(0.02, 0.32, distance)) * weight;
+    }
     void main() {
       float cy = rotation.x, sy = rotation.y;
       float cx = rotation.z, sx = rotation.w;
@@ -182,6 +199,15 @@
       p = vec3(p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx);
       // The rasterizer performs the perspective divide using clip-space w.
       gl_Position = vec4(p.xy * 0.80, 0.0, 1.0 - p.z * 0.12);
+      if (dot(abs(strokeWeights), vec3(1.0)) > 0.0) {
+        vec2 screen = gl_Position.xy / gl_Position.w;
+        vec2 push = vec2(0.0);
+        if (strokeWeights.x != 0.0) push += scatter(screen, stroke0, strokeWeights.x);
+        if (strokeWeights.y != 0.0) push += scatter(screen, stroke1, strokeWeights.y);
+        if (strokeWeights.z != 0.0) push += scatter(screen, stroke2, strokeWeights.z);
+        push *= 0.14 / max(1.0, length(push));
+        gl_Position.xy += push * gl_Position.w;
+      }
       gl_PointSize = max(1.0, pixelRatio * appearance.y * (1.0 + (p.z + 1.0) * 0.28));
       opacity = appearance.x * (0.14 + 0.86 * smoothstep(-0.85, 0.8, p.z));
     }`;
@@ -194,7 +220,7 @@
       gl_FragColor = vec4(0.941, 0.827, 0.788, alpha);
     }`;
 
-  function createWebGL(canvas, points) {
+  function createWebGL(canvas, points, strokeViews) {
     let gl;
     try {
       gl = canvas.getContext("webgl", { alpha: true, antialias: false, depth: false, premultipliedAlpha: true });
@@ -234,6 +260,10 @@
       gl.vertexAttribPointer(appearance, 2, gl.FLOAT, false, stride * 4, 12);
       const rotation = gl.getUniformLocation(program, "rotation");
       const ratio = gl.getUniformLocation(program, "pixelRatio");
+      const strokes = ["stroke0", "stroke1", "stroke2"].map(name => gl.getUniformLocation(program, name));
+      const weights = gl.getUniformLocation(program, "strokeWeights");
+      let hadStrokes = false;
+      let uploadedRevision = -1;
       gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.clearColor(0, 0, 0, 0);
@@ -243,10 +273,21 @@
           gl.viewport(0, 0, size, size);
           gl.uniform1f(ratio, pixelRatio);
         },
-        draw(yaw, pitch) {
+        draw(yaw, pitch, paths, strength, revision) {
           gl.clear(gl.COLOR_BUFFER_BIT);
           // Calculate the shared rotation once instead of per vertex.
           gl.uniform4f(rotation, Math.cos(yaw), Math.sin(yaw), Math.cos(pitch), Math.sin(pitch));
+          const hasStrokes = strength[0] !== 0 || strength[1] !== 0 || strength[2] !== 0;
+          if (hasStrokes) {
+            if (uploadedRevision !== revision) {
+              for (let i = 0; i < strokeCount; i++) gl.uniform4fv(strokes[i], strokeViews[i]);
+              uploadedRevision = revision;
+            }
+            gl.uniform3f(weights, strength[0], strength[1], strength[2]);
+          } else if (hadStrokes) {
+            gl.uniform3f(weights, 0, 0, 0);
+          }
+          hadStrokes = hasStrokes;
           gl.drawArrays(gl.POINTS, 0, particleCount);
         },
         dispose() {
@@ -268,6 +309,11 @@
     const bins = 8;
     const heads = new Int32Array(bins);
     const next = new Int32Array(particleCount);
+    const segmentX = new Float64Array(strokeCount);
+    const segmentY = new Float64Array(strokeCount);
+    const inverseLength = new Float64Array(strokeCount);
+    const bounds = new Float64Array(strokeCount * 4);
+    const activeSegments = new Int32Array(strokeCount);
     const colors = Array.from({ length: bins }, (_, bin) =>
       `rgba(240,211,201,${0.04 + bin * 0.105})`);
     let size = 0;
@@ -277,13 +323,33 @@
         size = canvas.width = canvas.height = nextSize;
         ratio = nextRatio;
       },
-      draw(yaw, pitch) {
+      draw(yaw, pitch, paths, strength) {
         const cy = Math.cos(yaw), sy = Math.sin(yaw);
         const cx = Math.cos(pitch), sx = Math.sin(pitch);
         const half = size / 2;
         context.clearRect(0, 0, size, size);
         heads.fill(-1);
         // Prepend in reverse order so each depth bin retains particle order.
+        // Prepare swept bounds once per draw before projecting individual points.
+        let segmentCount = 0;
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (let s = 0; s < strokeCount; s++) {
+          if (strength[s] === 0) continue;
+          const k = s * 4;
+          const dx = paths[k + 2] - paths[k], dy = paths[k + 3] - paths[k + 1];
+          segmentX[s] = dx;
+          segmentY[s] = dy;
+          inverseLength[s] = 1 / Math.max(dx * dx + dy * dy, 0.000001);
+          bounds[k] = Math.min(paths[k], paths[k + 2]) - strokeRadius;
+          bounds[k + 1] = Math.min(paths[k + 1], paths[k + 3]) - strokeRadius;
+          bounds[k + 2] = Math.max(paths[k], paths[k + 2]) + strokeRadius;
+          bounds[k + 3] = Math.max(paths[k + 1], paths[k + 3]) + strokeRadius;
+          minX = Math.min(minX, bounds[k]);
+          minY = Math.min(minY, bounds[k + 1]);
+          maxX = Math.max(maxX, bounds[k + 2]);
+          maxY = Math.max(maxY, bounds[k + 3]);
+          activeSegments[segmentCount++] = s;
+        }
         for (let p = particleCount - 1; p >= 0; p--) {
           const i = p * stride, j = p * 2;
           const x = points[i] * cy + points[i + 2] * sy;
@@ -291,8 +357,37 @@
           const y = points[i + 1] * cx - z * sx;
           const depth = points[i + 1] * sx + z * cx;
           const perspective = 0.80 / (1 - depth * 0.12);
-          projected[j] = half + x * half * perspective;
-          projected[j + 1] = half - y * half * perspective;
+          let screenX = x * perspective, screenY = y * perspective;
+          if (segmentCount && screenX >= minX && screenX <= maxX && screenY >= minY && screenY <= maxY) {
+            let pushX = 0, pushY = 0;
+            for (let segment = 0; segment < segmentCount; segment++) {
+              const s = activeSegments[segment];
+              const weight = strength[s];
+              const k = s * 4;
+              if (screenX < bounds[k] || screenY < bounds[k + 1] ||
+                  screenX > bounds[k + 2] || screenY > bounds[k + 3]) continue;
+              const dx = segmentX[s], dy = segmentY[s];
+              const projection = ((screenX - paths[k]) * dx + (screenY - paths[k + 1]) * dy) * inverseLength[s];
+              const along = projection < 0 ? 0 : projection > 1 ? 1 : projection;
+              const awayX = screenX - paths[k] - dx * along;
+              const awayY = screenY - paths[k + 1] - dy * along;
+              const distanceSquared = awayX * awayX + awayY * awayY;
+              if (distanceSquared >= strokeRadius * strokeRadius) continue;
+              const distance = Math.sqrt(distanceSquared);
+              const t = distance > 0.02 ? (distance - 0.02) / (strokeRadius - 0.02) : 0;
+              const force = (1 - t * t * (3 - 2 * t)) * weight / Math.max(distance, 0.025);
+              pushX += awayX * force;
+              pushY += awayY * force;
+            }
+            if (pushX !== 0 || pushY !== 0) {
+              const magnitudeSquared = pushX * pushX + pushY * pushY;
+              const limit = magnitudeSquared > 1 ? strokeTravel / Math.sqrt(magnitudeSquared) : strokeTravel;
+              screenX += pushX * limit;
+              screenY += pushY * limit;
+            }
+          }
+          projected[j] = half + screenX * half;
+          projected[j + 1] = half - screenY * half;
           const level = (depth + 0.85) / 1.65;
           const clampedLevel = level < 0 ? 0 : level > 1 ? 1 : level;
           const brightness = points[i + 3] * (0.14 + 0.86 * clampedLevel);
@@ -325,6 +420,17 @@
     let frame = null, idle = null, previousTime = null, budget = null;
     let elapsedRotation = 0, renderer = null, canvas = null, points = null;
     let canvasSize = 0, canvasRatio = 0;
+    let globeWidth = 0;
+    const paths = new Float32Array(strokeCount * 4);
+    const strokeViews = Array.from({ length: strokeCount }, (_, i) => paths.subarray(i * 4, i * 4 + 4));
+    const weights = new Float32Array(strokeCount);
+    const strengths = new Float32Array(strokeCount);
+    const strokeTimes = new Float64Array(strokeCount);
+    let revision = 0, strokeLength = 0;
+    let pointerKnown = false, pending = false;
+    let pointerX = 0, pointerY = 0, pointerTime = 0;
+    let startX = 0, startY = 0, startTime = 0;
+    let strokeStartX = 0, strokeStartY = 0, strokeStartTime = 0;
     let active = false, positioned = false, needsDraw = true;
 
     function visible() {
@@ -336,9 +442,60 @@
       positioned = true;
     }
 
+    function clearStrokes() {
+      pointerKnown = pending = false;
+      strokeLength = 0;
+      weights.fill(0);
+    }
+
+    // Store swept paths in projected globe coordinates, using the same
+    // smoothed center that was last painted. Pointer events do no layout work.
+    function updateStrokes(timestamp) {
+      if (pending && globeWidth > 0) {
+        const scale = 2 / globeWidth;
+        const centerX = window.innerWidth / 2 + x, centerY = window.innerHeight / 2 + y;
+        const forward = (pointerX - startX) * (startX - strokeStartX) +
+          (pointerY - startY) * (startY - strokeStartY);
+        const merge = strokeLength > 0 && pointerTime - strokeStartTime < strokeMergeMs &&
+          pointerTime - strokeTimes[0] < 45 && forward >= 0;
+        if (!merge) {
+          paths.copyWithin(4, 0, (strokeCount - 1) * 4);
+          for (let i = strokeCount - 1; i > 0; i--) {
+            strengths[i] = strengths[i - 1];
+            strokeTimes[i] = strokeTimes[i - 1];
+          }
+          paths[0] = (startX - centerX) * scale;
+          paths[1] = (centerY - startY) * scale;
+          strokeStartX = startX;
+          strokeStartY = startY;
+          strokeStartTime = pointerTime;
+          strokeLength = Math.min(strokeCount, strokeLength + 1);
+        }
+        paths[2] = (pointerX - centerX) * scale;
+        paths[3] = (centerY - pointerY) * scale;
+        const speed = Math.hypot(pointerX - startX, pointerY - startY) / Math.max(8, pointerTime - startTime);
+        const force = 0.25 + Math.min(0.75, speed * 0.35);
+        strengths[0] = merge ? Math.max(force, strengths[0] * Math.exp(-(pointerTime - strokeTimes[0]) / 80)) : force;
+        strokeTimes[0] = pointerTime;
+        revision++;
+        pending = false;
+      }
+      for (let i = 0; i < strokeLength; i++) {
+        const age = Math.max(0, timestamp - strokeTimes[i]);
+        if (age >= strokeLifetime) {
+          weights[i] = 0;
+        } else {
+          const remaining = 1 - age / strokeLifetime;
+          weights[i] = strengths[i] * Math.exp(-age / 170) * Math.cos(age * 0.009) * remaining * remaining;
+        }
+      }
+      if (strokeLength && timestamp - strokeTimes[0] >= strokeLifetime) strokeLength = 0;
+    }
+
     function resizeCanvas() {
       if (!canvas || !renderer) return;
       const width = glow.getBoundingClientRect().width;
+      globeWidth = width;
       const ratio = Math.min(maxPixelRatio, window.devicePixelRatio || 1) * budget.scale;
       const size = Math.max(1, Math.min(maxCanvasSize, Math.round(width * ratio)));
       if (size !== canvasSize || ratio !== canvasRatio) {
@@ -352,7 +509,7 @@
     function addCanvas(forceFallback) {
       const next = document.createElement("canvas");
       next.className = "particle-globe-layer";
-      let nextRenderer = forceFallback ? null : createWebGL(next, points);
+      let nextRenderer = forceFallback ? null : createWebGL(next, points, strokeViews);
       if (!nextRenderer) {
         // A canvas that acquired WebGL cannot also acquire a 2D context.
         const fallback = document.createElement("canvas");
@@ -405,8 +562,10 @@
       }
       if (renderer && !reducedMotion && budget.observe(delta)) resizeCanvas();
       if (renderer && (needsDraw || (!reducedMotion && budget.ready(timestamp)))) {
+        if (!reducedMotion && (pending || strokeLength)) updateStrokes(timestamp);
         // The pitch changes slowly as the shell turns, revealing new angles.
-        renderer.draw(0.00018 * elapsedRotation + 0.45, 0.35 + 0.30 * Math.sin(elapsedRotation * 0.00007));
+        renderer.draw(0.00018 * elapsedRotation + 0.45, 0.35 + 0.30 * Math.sin(elapsedRotation * 0.00007),
+          paths, weights, revision);
         budget.didDraw(timestamp);
         needsDraw = false;
       }
@@ -439,6 +598,7 @@
       if (frame !== null) cancelAnimationFrame(frame);
       if (idle !== null) cancelIdleCallback(idle);
       frame = idle = previousTime = null;
+      clearStrokes();
       if (renderer) budget = createDrawBudget(renderer.fallback);
       if (positioned) glowStyle.transform = "";
       positioned = false;
@@ -447,6 +607,26 @@
 
     modal.addEventListener("pointermove", event => {
       if (!visible() || event.pointerType === "touch") return;
+      if (renderer && !reducedMotion && globeWidth > 0) {
+        const now = performance.now();
+        if (!pointerKnown || now - pointerTime >= pointerTimeout) {
+          pointerX = event.clientX;
+          pointerY = event.clientY;
+          pointerTime = now;
+          pointerKnown = true;
+          pending = false;
+        } else if (event.clientX !== pointerX || event.clientY !== pointerY) {
+          if (!pending) {
+            startX = pointerX;
+            startY = pointerY;
+            startTime = pointerTime;
+          }
+          pointerX = event.clientX;
+          pointerY = event.clientY;
+          pointerTime = now;
+          pointerKnown = pending = true;
+        }
+      }
       const width = Math.max(0, window.innerWidth);
       const height = Math.max(0, window.innerHeight);
       const dx = Math.min(width, Math.max(0, event.clientX)) - width / 2;
@@ -458,6 +638,9 @@
       if (frame === null) previousTime = performance.now();
       scheduleFrame();
     }, { passive: true });
+    modal.addEventListener("pointerleave", () => {
+      pointerKnown = pending = false;
+    });
 
     // The gate resets explicitly before reveal. Also handle a native close
     // while allowing a dialog that has already been reopened to keep running.
@@ -473,6 +656,7 @@
     window.addEventListener("pageshow", activate);
     window.addEventListener("resize", () => {
       // Offsets remain relative to the new center and cannot exceed maxTravel.
+      clearStrokes();
       if (visible()) {
         resizeCanvas();
         if (renderer) scheduleFrame();
@@ -480,6 +664,8 @@
     }, { passive: true });
     motionPreference.addEventListener("change", () => {
       reducedMotion = motionPreference.matches;
+      clearStrokes();
+      needsDraw = true;
       previousTime = null;
       if (visible()) scheduleFrame();
     });

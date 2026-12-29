@@ -82,6 +82,7 @@
       width: 100%; height: 100%; opacity: 0; cursor: text;
       font-size: 16px;
     }
+    .antiscroll-challenge .challenge-input:read-only { cursor: default; }
     .antiscroll-challenge .challenge-keyboard {
       display: grid; gap: .22rem; margin: .65rem 0; user-select: none;
     }
@@ -282,6 +283,7 @@
     let pressedKey = null;
     let busy = false;
     let composing = false;
+    let typingComplete = false;
     let typedText = "";
     let correctCount = 0;
     let firstMismatch = Infinity;
@@ -313,12 +315,15 @@
       clearInterval(interval);
       interval = null;
       busy = composing = false;
+      typingComplete = false;
       typedText = "";
       correctCount = 0;
       firstMismatch = Infinity;
       wordEnds = [];
       input.value = "";
       input.disabled = false;
+      input.readOnly = false;
+      caret.hidden = false;
       cancelButton.disabled = false;
       characters = [];
       extraCharacters = [];
@@ -358,10 +363,9 @@
       const remaining = Math.max(0, Math.ceil((current.readyAt - Date.now()) / 1000));
       const nextTimer = remaining ? `Wait ${remaining} ${remaining === 1 ? "second" : "seconds"}` : "Wait complete";
       if (timer.textContent !== nextTimer) timer.textContent = nextTimer;
-      const typed = !composing && typedText === input.value && AntiScrollChallenge.matchesText(current, typedText);
-      startButton.disabled = busy || !typed || remaining > 0;
+      startButton.disabled = busy || !typingComplete || remaining > 0;
       let nextFeedback = "Keep typing.";
-      if (typed) {
+      if (typingComplete) {
         nextFeedback = remaining ? "Typing complete. Finish waiting." : "Ready to start browsing.";
       } else if (typedText.length > current.prompt.length) {
         nextFeedback = typedText.startsWith(current.prompt)
@@ -409,7 +413,8 @@
 
     function updateCursor() {
       if (!current) return;
-      const index = Math.min(input.selectionStart ?? typedText.length, characters.length + extraCharacters.length);
+      const index = typingComplete ? typedText.length :
+        Math.min(input.selectionStart ?? typedText.length, characters.length + extraCharacters.length);
       const marker = characters[index] ?? extraCharacters[index - characters.length] ?? null;
       if (currentCharacter !== marker) {
         currentCharacter?.classList.remove("challenge-current");
@@ -455,6 +460,14 @@
         });
         extraText.replaceChildren(fragment);
         measureTrack();
+      }
+      if (!composing && AntiScrollChallenge.matchesText(current, typedText)) {
+        typingComplete = true;
+        input.readOnly = true;
+        caret.hidden = true;
+        setWarning(capsWarning, false);
+        setWarning(focusWarning, false);
+        clearPressed();
       }
       updateCursor();
       updateStats();
@@ -520,7 +533,7 @@
     });
 
     startButton.addEventListener("click", async event => {
-      if (!event.isTrusted || !available || busy || composing || typedText !== input.value ||
+      if (!event.isTrusted || !available || busy || !typingComplete ||
           !AntiScrollChallenge.isComplete(current, typedText, Date.now())) return;
       const attempt = generation;
       busy = true;
@@ -548,11 +561,11 @@
       input.addEventListener(type, event => event.preventDefault());
     }
     input.addEventListener("beforeinput", event => {
-      if (event.inputType?.startsWith("insertFromPaste") || event.inputType === "insertFromDrop") {
-        event.preventDefault();
-      } else if (!event.isTrusted || input.value !== typedText) {
+      if (typingComplete || !event.isTrusted || input.value !== typedText) {
         event.preventDefault();
         input.value = typedText;
+      } else if (event.inputType?.startsWith("insertFromPaste") || event.inputType === "insertFromDrop") {
+        event.preventDefault();
       }
     });
     // The tape is a visual view of the input. Keep native keyboard selection
@@ -562,7 +575,7 @@
       input.focus();
     });
     input.addEventListener("keydown", event => {
-      if (!event.isTrusted) return;
+      if (!event.isTrusted || typingComplete) return;
       setWarning(capsWarning, Boolean(event.getModifierState?.("CapsLock")));
       const previousKey = pressedKey;
       const previousAlternate = previousKey?.classList.contains("challenge-alternate");
@@ -578,20 +591,24 @@
       }
     });
     input.addEventListener("keyup", event => {
-      if (!event.isTrusted) return;
+      if (!event.isTrusted || typingComplete) return;
       setWarning(capsWarning, Boolean(event.getModifierState?.("CapsLock")));
     });
     input.addEventListener("focus", () => { setWarning(focusWarning, false); });
     input.addEventListener("blur", () => {
-      if (current) setWarning(focusWarning, true);
+      if (current && !typingComplete) setWarning(focusWarning, true);
       clearPressed();
     });
     input.addEventListener("compositionstart", event => {
-      if (!event.isTrusted) return;
+      if (!event.isTrusted || typingComplete) return;
       composing = true;
       updateTime();
     });
     input.addEventListener("compositionend", event => {
+      if (typingComplete) {
+        input.value = typedText;
+        return;
+      }
       if (!event.isTrusted) return;
       composing = false;
       const previous = typedText;
@@ -599,7 +616,7 @@
       updateCharacters(previous);
     });
     input.addEventListener("input", event => {
-      if (!event.isTrusted) {
+      if (!event.isTrusted || typingComplete) {
         input.value = typedText;
         return;
       }

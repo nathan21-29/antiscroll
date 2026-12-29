@@ -18,12 +18,209 @@ const authorizationExtensionPath = path.join(profileRoot, 'authorization-extensi
 const mediaObserverPath = path.join(profileRoot, 'media-observer');
 const slowBodyMs = 1200;
 const reducedMotion = process.env.ANTISCROLL_REDUCED_MOTION !== '0';
+const globeOnly = process.env.ANTISCROLL_GLOBE_ONLY === '1';
+const particleCanvas = "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.particle-globe-layer')";
 let browserProcess;
 let socket;
 let server;
 let stderr = '';
 let nextCommandId = 1;
 const pendingCommands = new Map();
+
+// Runs only in the copied extension options page. Firefox's BiDi implementation
+// cannot evaluate moz-extension pages directly, so results go through the
+// disposable extension's local storage and bootstrap bridge.
+function optionsFixture() {
+  const byId = id => document.getElementById(id);
+  const wait = async predicate => {
+    const deadline = Date.now() + 5000;
+    while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+    if (!predicate()) throw new Error('options form did not reach its expected state');
+  };
+  const expect = (condition, message) => { if (!condition) throw new Error(message); };
+  const rect = element => {
+    const { x, y, width, height } = element.getBoundingClientRect();
+    return { x, y, width, height };
+  };
+  const contrast = element => {
+    const color = value => (value.match(/[\d.]+/g) ?? []).map(Number);
+    const foreground = color(getComputedStyle(element).color);
+    let background;
+    for (let node = element; node; node = node.parentElement) {
+      const value = color(getComputedStyle(node).backgroundColor);
+      if (value.length === 3 || value[3] === 1) { background = value; break; }
+    }
+    expect(background && foreground.length >= 3, 'contrast colors unavailable');
+    const luminance = rgb => {
+      const linear = rgb.slice(0, 3).map(channel => {
+        const value = channel / 255;
+        return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
+      });
+      return .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2];
+    };
+    const values = [luminance(foreground), luminance(background)].sort((a, b) => a - b);
+    return (values[1] + .05) / (values[0] + .05);
+  };
+  const snapshot = () => {
+    const sidebar = rect(document.querySelector('.sidebar'));
+    const content = rect(document.querySelector('.content'));
+    const links = [...document.querySelectorAll('.section-nav a')];
+    expect(links.length === 3, 'expected three section links');
+    expect(links.every(link => byId(link.hash.slice(1)) && link.textContent.trim()), 'section links must target named sections');
+    expect(links.filter(link => link.getAttribute('aria-current') === 'location').length === 1, 'one section must be current');
+    const current = links.find(link => link.getAttribute('aria-current') === 'location');
+    const activeId = current.hash.slice(1);
+    expect(byId('page-title').textContent.trim() === current.textContent.trim(), 'page title must match current category');
+    for (const link of links) {
+      const section = byId(link.hash.slice(1));
+      expect(Boolean(section.getClientRects().length) === (section.id === activeId), 'only the current category may be visible');
+    }
+    const fields = ['graceSeconds', 'waitSeconds', 'wordCount', 'browseSeconds', 'diagnostics'].map(id => {
+      const field = byId(id);
+      expect(field.labels?.length === 1 && field.labels[0].textContent.trim(), id + ' needs an accessible label');
+      const bounds = rect(field);
+      const visible = field.closest('section').id === activeId;
+      expect((bounds.width > 0 && bounds.height > 0) === visible, id + ' visibility does not match category');
+      if (visible) expect(bounds.x >= -1 && bounds.x + bounds.width <= innerWidth + 1, id + ' extends beyond the viewport');
+      return { id, bounds };
+    });
+    if (activeId === 'browsing-override') {
+      const boxes = fields.filter(field => ['waitSeconds', 'wordCount', 'browseSeconds'].includes(field.id));
+      const first = boxes[0].bounds;
+      for (const { id, bounds } of boxes) {
+        expect(Math.abs(bounds.x - first.x) <= 1 &&
+          Math.abs(bounds.width - first.width) <= 1, id + ' is not aligned with the other input boxes');
+      }
+    }
+    expect(document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1, 'horizontal page overflow');
+    const contentElement = document.querySelector('.content');
+    expect(contentElement.scrollWidth <= contentElement.clientWidth + 1, 'horizontal content overflow');
+    expect(document.querySelector('button[type=submit]')?.textContent.trim() === 'Save settings', 'save action missing');
+    expect(byId('status').getAttribute('role') === 'status', 'status is not announced');
+    const contrasts = [...document.querySelectorAll('h1, .setting-copy p, .setting-copy label, .section-nav a, button[type=submit]')]
+      .map(contrast);
+    const forcedColors = matchMedia('(forced-colors: active)').matches;
+    if (!forcedColors) expect(contrasts.every(value => value >= 4.5), 'text contrast below 4.5: ' + Math.min(...contrasts));
+    const fontLoaded = [...document.fonts].some(face => /Montserrat/i.test(face.family) && face.status === 'loaded');
+    const canvas = getComputedStyle(document.body).backgroundColor;
+    const canvasChannels = (canvas.match(/[\d.]+/g) ?? []).map(Number);
+    const darkCanvas = canvasChannels.length >= 3 && canvasChannels.slice(0, 3).every(channel => channel < 80);
+    return { width: innerWidth, height: innerHeight, sidebar, content, fields,
+      dark: matchMedia('(prefers-color-scheme: dark)').matches,
+      forcedColors, fontLoaded, activeId, darkCanvas, minContrast: Math.min(...contrasts), canvas };
+  };
+  async function run() {
+    await wait(() => !byId('controls').disabled);
+    const favicon = document.querySelector('link[rel="icon"]');
+    expect(favicon?.getAttribute('href') === '../assets/lock.svg', 'settings favicon is missing');
+    const icon = new Image();
+    icon.src = favicon.href;
+    await icon.decode();
+    expect(icon.naturalWidth === 64 && icon.naturalHeight === 64, 'lock icon failed to decode');
+    const values = ['graceSeconds', 'waitSeconds', 'browseSeconds'].map(id => Number(byId(id).value));
+    if (sessionStorage.getItem('smoke-options-stage') === 'reload') {
+      expect(JSON.stringify(values) === '[12,4,4]' && byId('wordCount').value === '10' &&
+        byId('diagnostics').checked, 'saved settings were not reloaded');
+      byId('diagnostics').checked = false;
+      byId('settings').requestSubmit();
+      await wait(() => byId('status').textContent === 'Settings saved.');
+      await browser.storage.local.set({ smokeOptions: { passed: true } });
+      return;
+    }
+    expect(JSON.stringify(values) === '[180,30,300]' && byId('wordCount').value === '15' && !byId('diagnostics').checked, 'wrong default options');
+    expect(JSON.stringify(Array.from(byId('wordCount').options, option => Number(option.value))) === '[10,15,25,50,100]', 'wrong word counts');
+    browser.storage.onChanged.addListener(async (changes, area) => {
+      if (area !== 'local' || !changes.smokeOptionsCommand) return;
+      const { id, action, pane } = changes.smokeOptionsCommand.newValue;
+      try {
+        let result = true;
+        if (action === 'snapshot') {
+          await document.fonts.ready;
+          result = snapshot();
+        }
+        if (action === 'select') {
+          const link = document.querySelectorAll('.section-nav a')[pane];
+          expect(link, 'unknown category');
+          link.click();
+          await wait(() => link.getAttribute('aria-current') === 'location' && !byId(link.hash.slice(1)).hidden);
+          document.querySelector('.content').scrollTo(0, 0);
+          scrollTo(0, 0);
+        }
+        if (action === 'navigation') {
+          byId('graceSeconds').value = '23';
+          for (const link of document.querySelectorAll('.section-nav a')) {
+            link.click();
+            await new Promise(resolve => setTimeout(resolve, 100));
+            expect(location.hash === link.hash, 'section navigation did not update the fragment');
+            expect(link.getAttribute('aria-current') === 'location' &&
+              document.querySelectorAll('.section-nav [aria-current=location]').length === 1,
+              'section navigation did not update the current section');
+            expect(byId('page-title').textContent.trim() === link.textContent.trim() &&
+              !byId(link.hash.slice(1)).hidden, 'section navigation did not show the matching pane');
+            expect(byId('graceSeconds').value === '23', 'section navigation lost an unsaved edit');
+          }
+          byId('graceSeconds').value = '180';
+          document.querySelector('.section-nav a').click();
+          await new Promise(resolve => setTimeout(resolve, 100));
+          scrollTo(0, 0);
+          document.querySelector('.content').scrollTo(0, 0);
+        }
+        if (action === 'focus') {
+          byId('diagnostics').focus();
+          result = { focused: document.activeElement === byId('diagnostics'),
+            outline: getComputedStyle(byId('diagnostics')).outlineStyle };
+        }
+        if (action === 'focus-nav') document.querySelector('.section-nav a').focus();
+        if (action === 'bottom') {
+          byId('settings').requestSubmit();
+          await wait(() => byId('status').textContent === 'Settings saved.');
+          byId('durationHelp').scrollIntoView({ block: 'nearest' });
+          const button = document.querySelector('button[type=submit]');
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const buttonBounds = rect(button);
+          const statusBounds = rect(byId('status'));
+          const helpBounds = rect(byId('durationHelp'));
+          const paneBounds = rect(document.querySelector('.settings-pane'));
+          expect(helpBounds.y >= paneBounds.y - 1 &&
+            helpBounds.y + helpBounds.height <= paneBounds.y + paneBounds.height + 1, 'duration help must be reachable');
+          for (const bounds of [buttonBounds, statusBounds]) {
+            expect(bounds.y >= -1 && bounds.y + bounds.height <= innerHeight + 1,
+              'save action and status must be reachable together');
+          }
+          result = { buttonBounds, statusBounds };
+        }
+        if (action === 'clear-status') byId('status').textContent = '';
+        if (action === 'checked') result = byId('diagnostics').checked;
+        if (action === 'save') {
+          const diagnosticsLink = document.querySelector('a[href="#diagnostics-section"]');
+          diagnosticsLink.click();
+          await wait(() => !byId('diagnostics-section').hidden);
+          byId('graceSeconds').value = '0';
+          byId('settings').requestSubmit();
+          await wait(() => !byId('direct-messages').hidden && document.activeElement === byId('graceSeconds'));
+          expect(byId('graceSeconds').getAttribute('aria-invalid') === 'true' &&
+            document.activeElement === byId('graceSeconds'), 'invalid duration must be focused and identified');
+          byId('graceSeconds').value = '12';
+          byId('waitSeconds').value = '4';
+          byId('browseSeconds').value = '4';
+          byId('wordCount').value = '10';
+          byId('diagnostics').checked = true;
+          byId('settings').requestSubmit();
+          await wait(() => byId('status').textContent === 'Settings saved.');
+          sessionStorage.setItem('smoke-options-stage', 'reload');
+          location.reload();
+          return;
+        }
+        await browser.storage.local.set({ smokeOptionsReply: { id, result } });
+      } catch (error) {
+        if (action === 'save') await browser.storage.local.set({ smokeOptions: { passed: false, error: error.message } });
+        else await browser.storage.local.set({ smokeOptionsReply: { id, error: error.message } });
+      }
+    });
+    await browser.storage.local.set({ smokeOptions: { ready: true } });
+  }
+  run().catch(error => browser.storage.local.set({ smokeOptions: { passed: false, error: error.message } }));
+}
 
 function command(method, params = {}) {
   const id = nextCommandId++;
@@ -39,7 +236,7 @@ function command(method, params = {}) {
       },
       reject: error => {
         clearTimeout(timer);
-        reject(error);
+        reject(new Error(`${method}: ${error.message}`));
       },
     });
   });
@@ -435,7 +632,11 @@ try {
   await mkdir(tempRoot, { recursive: true });
   await mkdir(profilePath, { recursive: true });
   // Run again with ANTISCROLL_REDUCED_MOTION=0 to check the normal-motion path.
-  await writeFile(path.join(profilePath, 'user.js'), `user_pref("ui.prefersReducedMotion", ${reducedMotion ? 1 : 0});\nuser_pref("privacy.reduceTimerPrecision", false);\n`);
+  const optionsScheme = process.env.ANTISCROLL_OPTIONS_COLOR_SCHEME;
+  const optionsForcedColors = process.env.ANTISCROLL_OPTIONS_FORCED_COLORS === '1';
+  const optionsOnly = optionsForcedColors || process.env.ANTISCROLL_OPTIONS_ONLY === '1';
+  assert.ok(!optionsScheme || ['light', 'dark'].includes(optionsScheme), 'options color scheme must be light or dark');
+  await writeFile(path.join(profilePath, 'user.js'), `user_pref("ui.prefersReducedMotion", ${reducedMotion ? 1 : 0});\nuser_pref("privacy.reduceTimerPrecision", false);\n${optionsScheme ? `user_pref("layout.css.prefers-color-scheme.content-override", ${optionsScheme === 'dark' ? 0 : 1});\n` : ''}${optionsForcedColors ? 'user_pref("browser.display.document_color_use", 2);\n' : ''}`);
   await mkdir(fixtureExtensionPath, { recursive: true });
 
   function graphPayload(lastActivity) {
@@ -457,6 +658,56 @@ try {
 
   server = createServer((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
+    // BiDi cannot resize or capture privileged moz-extension tabs in this Zen
+    // build. Serve the same production options files on loopback for visual
+    // checks, with a storage shim confined to this disposable test page.
+    if (url.pathname.startsWith('/settings-preview/')) {
+      const file = url.pathname.slice('/settings-preview/'.length);
+      if (file === 'shim.js') {
+        response.writeHead(200, { 'content-type': 'text/javascript' }).end(`
+          const listeners = [];
+          const values = {};
+          globalThis.smokeOptionsStorage = values;
+          globalThis.browser = { storage: {
+            local: {
+              async get(key) { return { [key]: values[key] }; },
+              async set(entries) {
+                const changes = {};
+                for (const [key, newValue] of Object.entries(entries)) {
+                  changes[key] = { oldValue: values[key], newValue };
+                  values[key] = newValue;
+                }
+                for (const listener of listeners) listener(changes, 'local');
+              }
+            },
+            onChanged: { addListener(listener) { listeners.push(listener); } }
+          } };`);
+        return;
+      }
+      if (file === 'probe.js') {
+        response.writeHead(200, { 'content-type': 'text/javascript' }).end(`(${optionsFixture.toString()})();`);
+        return;
+      }
+      const files = {
+        'options/index.html': 'text/html',
+        'options/styles.css': 'text/css',
+        'options/options.js': 'text/javascript',
+        'shared/settings.js': 'text/javascript',
+        'assets/montserrat-latin.woff2': 'font/woff2',
+        'assets/lock.svg': 'image/svg+xml',
+      };
+      if (!files[file]) {
+        response.writeHead(404).end();
+        return;
+      }
+      readFile(path.join(repoRoot, file), file.endsWith('.woff2') ? undefined : 'utf8').then(source => {
+        if (file === 'options/index.html') {
+          source = source.replace('</head>', '<script src="../shim.js"></script><script defer src="../probe.js"></script></head>');
+        }
+        response.writeHead(200, { 'content-type': files[file], 'cache-control': 'no-store' }).end(source);
+      }).catch(() => response.writeHead(500).end());
+      return;
+    }
     if (url.pathname === '/api/graphql' && request.method === 'POST') {
       const body = graphBodies[url.searchParams.get('mode')];
       if (!body) {
@@ -553,12 +804,14 @@ try {
     manifest_version: manifest.manifest_version,
     name: 'AntiScroll smoke fixture',
     version: manifest.version,
+    browser_action: manifest.browser_action,
     permissions: ['http://127.0.0.1/*', 'webRequest', 'webRequestBlocking'],
     background: {
       scripts: ['shared/unread.js', 'shared/graphql.js', 'background.js', 'smoke-background.js'],
     },
     content_scripts: [{
       matches: [`http://127.0.0.1/*`],
+      exclude_matches: ['http://127.0.0.1/settings-preview/*'],
       css: gateContentScript.css,
       js: ['content/glow.js', 'content/gate.js', 'content/detection.js', 'shared/observation.js', 'content/observation-session.js', 'content/smoke-bridge.js'],
       css_origin: gateContentScript.css_origin,
@@ -569,10 +822,11 @@ try {
   };
   await mkdir(path.join(fixtureExtensionPath, 'content'), { recursive: true });
   await mkdir(path.join(fixtureExtensionPath, 'shared'), { recursive: true });
+  await mkdir(path.join(fixtureExtensionPath, 'assets'), { recursive: true });
   await writeFile(path.join(fixtureExtensionPath, 'manifest.json'), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
   for (const file of [
     'content/glow.js', 'content/gate.js', 'content/detection.js', 'content/styles.css', 'content/observation-session.js',
-    'shared/observation.js', 'shared/unread.js', 'background.js',
+    'shared/observation.js', 'shared/unread.js', 'background.js', 'assets/lock.svg',
   ]) {
     await cp(path.join(repoRoot, file), path.join(fixtureExtensionPath, file));
   }
@@ -581,8 +835,11 @@ try {
   const glowPath = path.join(fixtureExtensionPath, 'content/glow.js');
   const glowSource = await readFile(glowPath, 'utf8');
   const measuredGlow = glowSource.replace('budget.didDraw(timestamp);',
-    'budget.didDraw(timestamp); globalThis.antiScrollSmokeDraw?.(timestamp);');
+    'budget.didDraw(timestamp); globalThis.antiScrollSmokeDraw?.(timestamp);')
+    .replace('gl.drawArrays(gl.POINTS, 0, particleCount);',
+      'gl.drawArrays(gl.POINTS, 0, particleCount); globalThis.antiScrollSmokeInspect?.(gl, program, particleCount);');
   assert.notEqual(measuredGlow, glowSource);
+  assert.match(measuredGlow, /antiScrollSmokeInspect/);
   await writeFile(glowPath, measuredGlow);
   // Change only the test copy's origin allowlist so the actual observation
   // adapter and sender can operate on a local fixture without Instagram data.
@@ -612,6 +869,47 @@ try {
   const nativeFrame = requestAnimationFrame.bind(window);
   let frameTimings = null, callbackTimes = null, drawTimes = null;
   globalThis.antiScrollSmokeDraw = timestamp => drawTimes?.push(timestamp);
+  // Compare the same GPU pose with and without the active displacement. This
+  // synchronous readback is armed only for the visual check, outside timings.
+  document.addEventListener('antiscroll-smoke-globe-inspect', event => {
+    globalThis.antiScrollSmokeInspect = (gl, program, particleCount) => {
+      const weightsLocation = gl.getUniformLocation(program, 'strokeWeights');
+      if (!weightsLocation) return;
+      const weights = gl.getUniform(program, weightsLocation);
+      if (!weights || !Array.from(weights).some(value => Math.abs(value) > 0.001)) return;
+      globalThis.antiScrollSmokeInspect = null;
+      const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
+      const active = new Uint8Array(width * height * 4);
+      const idle = new Uint8Array(active.length);
+      const capture = () => {
+        const image = document.createElement('canvas');
+        image.width = width;
+        image.height = height;
+        const context = image.getContext('2d');
+        context.fillStyle = '#000';
+        context.fillRect(0, 0, width, height);
+        context.drawImage(gl.canvas, 0, 0);
+        return image.toDataURL('image/png');
+      };
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, active);
+      const activeImage = event.detail === 'preview' ? capture() : null;
+      gl.uniform3f(weightsLocation, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.POINTS, 0, particleCount);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, idle);
+      if (activeImage) document.documentElement.setAttribute('data-smoke-globe-images', JSON.stringify([activeImage, capture()]));
+      gl.uniform3fv(weightsLocation, weights);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.POINTS, 0, particleCount);
+      let changedPixels = 0, activePixels = 0;
+      for (let i = 0; i < active.length; i += 4) {
+        if (active[i + 3] || idle[i + 3]) activePixels++;
+        if (active[i] !== idle[i] || active[i + 1] !== idle[i + 1] ||
+            active[i + 2] !== idle[i + 2] || active[i + 3] !== idle[i + 3]) changedPixels++;
+      }
+      document.documentElement.setAttribute('data-smoke-globe-inspection', JSON.stringify({ changedPixels, activePixels }));
+    };
+  });
   globalThis.requestAnimationFrame = callback => nativeFrame(timestamp => {
     if (!frameTimings) return callback(timestamp);
     const start = performance.now();
@@ -694,7 +992,9 @@ try {
     ];
     authorizationManifest.browser_specific_settings.gecko.id = `antiscroll-authorization-smoke-${process.pid}@local`;
     authorizationManifest.content_scripts[0].matches = ['http://127.0.0.1/*'];
-    authorizationManifest.content_scripts[0].exclude_matches = ['http://127.0.0.1/bootstrap'];
+    authorizationManifest.content_scripts[0].exclude_matches = [
+      'http://127.0.0.1/bootstrap', 'http://127.0.0.1/settings-preview/*',
+    ];
     authorizationManifest.content_scripts[0].js.push('content/smoke-read-authorization.js');
     authorizationManifest.background.scripts.push('smoke-options-background.js');
     // A separate bootstrap page observes fixture-only options test results.
@@ -714,38 +1014,8 @@ try {
     const optionsPath = path.join(authorizationExtensionPath, 'options', 'index.html');
     const optionsHtml = await readFile(optionsPath, 'utf8');
     await writeFile(optionsPath, optionsHtml.replace('</head>', '<script defer src="smoke-options.js"></script>\n</head>'));
-    await writeFile(path.join(authorizationExtensionPath, 'options', 'smoke-options.js'), `(() => {
-      const byId = id => document.getElementById(id);
-      const wait = async predicate => {
-        const deadline = Date.now() + 5000;
-        while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
-        if (!predicate()) throw new Error('options form did not reach its expected state');
-      };
-      const expect = (condition, message) => { if (!condition) throw new Error(message); };
-      async function run() {
-        await wait(() => !byId('controls').disabled);
-        const values = ['graceSeconds', 'waitSeconds', 'browseSeconds'].map(id => Number(byId(id).value));
-        if (sessionStorage.getItem('smoke-options-stage') === 'reload') {
-          expect(JSON.stringify(values) === '[12,4,4]' && byId('wordCount').value === '10', 'saved settings were not reloaded');
-          await browser.storage.local.set({ smokeOptions: { passed: true } });
-          return;
-        }
-        expect(JSON.stringify(values) === '[180,30,300]' && byId('wordCount').value === '15' && !byId('diagnostics').checked, 'wrong default options');
-        expect(JSON.stringify(Array.from(byId('wordCount').options, option => Number(option.value))) === '[10,15,25,50,100]', 'wrong word counts');
-        byId('graceSeconds').value = '0';
-        byId('settings').requestSubmit();
-        expect(byId('graceSeconds').getAttribute('aria-invalid') === 'true', 'invalid duration accepted');
-        byId('graceSeconds').value = '12';
-        byId('waitSeconds').value = '4';
-        byId('browseSeconds').value = '4';
-        byId('wordCount').value = '10';
-        byId('settings').requestSubmit();
-        await wait(() => byId('status').textContent === 'Settings saved.');
-        sessionStorage.setItem('smoke-options-stage', 'reload');
-        location.reload();
-      }
-      run().catch(error => browser.storage.local.set({ smokeOptions: { passed: false, error: error.message } }));
-    })();\n`);
+    await writeFile(path.join(authorizationExtensionPath, 'options', 'smoke-options.js'),
+      `(${optionsFixture.toString()})();\n`);
     await writeFile(path.join(authorizationExtensionPath, 'shared/graphql.js'), fixtureGraphSource);
     const routeSource = await readFile(path.join(repoRoot, 'shared/routes.js'), 'utf8');
     const fixtureRouteSource = routeSource.replace(/"https:\/\/www\.instagram\.com",\s*"https:\/\/instagram\.com",/, `"${origin}",`);
@@ -769,7 +1039,10 @@ try {
     await writeFile(path.join(authorizationExtensionPath, 'content/smoke-bootstrap.js'), `document.documentElement.setAttribute('data-smoke-options', browser.runtime.getURL('options/index.html'));
       const expose = result => document.documentElement.setAttribute('data-smoke-options-result', JSON.stringify(result ?? null));
       browser.storage.local.get('smokeOptions').then(result => expose(result.smokeOptions));
-      browser.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.smokeOptions) expose(changes.smokeOptions.newValue); });
+      browser.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && changes.smokeOptions) expose(changes.smokeOptions.newValue);
+      });
+      document.addEventListener('antiscroll-smoke-options-command', event => browser.storage.local.set({smokeOptionsCommand: JSON.parse(event.detail)}));
       document.addEventListener('antiscroll-smoke-open-options', () => browser.runtime.sendMessage({type:'antiscroll-smoke-open-options'}).catch(error => document.documentElement.setAttribute('data-smoke-options-error', String(error))));\n`);
     await writeFile(path.join(authorizationExtensionPath, 'content/smoke-read-authorization.js'), `(() => {
       function expose(value) {
@@ -828,6 +1101,9 @@ try {
     extensionData: { type: 'path', path: repoRoot },
   });
   assert.equal(productionInstall.extension, manifest.browser_specific_settings.gecko.id);
+  assert.equal(manifest.browser_action?.default_title, 'AntiScroll settings', 'toolbar action must be registered');
+  assert.equal(manifest.browser_action?.default_popup, undefined, 'toolbar action must remain a click handler');
+  assert.equal(manifest.options_ui?.page, 'options/index.html', 'toolbar destination must be registered');
 
   // Verify the actual temporary observer manifest is accepted unchanged.
   const observerManifest = JSON.parse(await readFile(path.join(repoRoot, '.live-media-diagnostic', 'manifest.json'), 'utf8'));
@@ -842,6 +1118,7 @@ try {
     extensionData: { type: 'path', path: fixtureExtensionPath },
   });
   assert.match(fixtureInstall.extension, /^antiscroll-smoke-/);
+  if (!optionsOnly) {
   const { context } = await command('browsingContext.create', { type: 'tab' });
   assert.ok(context, 'a fresh isolated browser tab is available');
 
@@ -893,7 +1170,6 @@ try {
   assert.equal(theme.hitTesting, 'none');
   assert.equal(theme.reducedMotion, reducedMotion, 'fixture motion preference');
   await command('browsingContext.activate', { context });
-  const particleCanvas = "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.particle-globe-layer')";
   await waitForValue(context, `Boolean(${particleCanvas}?.width > 1)`, Boolean, 'projected globe did not initialize');
   const canvasSize = JSON.parse(await evaluate(context, `JSON.stringify({
     width: ${particleCanvas}.width, height: ${particleCanvas}.height,
@@ -951,8 +1227,78 @@ try {
     const slowest = drawIntervals.slice(-Math.ceil(drawIntervals.length * 0.01));
     const low = 1000 * slowest.length / slowest.reduce((sum, interval) => sum + interval, 0);
     console.log(`GLOBE DRAW CADENCE: ${cadence.drawTimes.length} draws, ${(1000 / average).toFixed(2)} FPS equivalent, p99 ${p99Interval.toFixed(2)} ms, 1% low ${low.toFixed(2)} FPS equivalent (submission timestamps)`);
+
+    const viewport = JSON.parse(await evaluate(context, 'JSON.stringify({ x: innerWidth / 2, y: innerHeight / 2 })'));
+    const move = (x, y, duration = 0) => ({ type: 'pointerMove', x: Math.round(x), y: Math.round(y), origin: 'viewport', duration });
+    const pointerActions = actions => command('input.performActions', { context, actions: [{
+      type: 'pointer', id: 'smoke-mouse', parameters: { pointerType: 'mouse' }, actions,
+    }] });
+    const timingCommand = detail => evaluate(context, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-timing', { detail: '${detail}' })); true`);
+    const reportTiming = async label => {
+      await timingCommand('stop');
+      const sample = JSON.parse(await evaluate(context, `JSON.stringify({
+        cpu: JSON.parse(document.documentElement.getAttribute('data-smoke-globe-timings')),
+        ...JSON.parse(document.documentElement.getAttribute('data-smoke-globe-cadence'))
+      })`));
+      assert.ok(sample.cpu.length >= 6 && sample.drawTimes.length >= 6, `${label} needs animation samples`);
+      const intervals = sample.drawTimes.slice(1).map((time, i) => time - sample.drawTimes[i]).sort((a, b) => a - b);
+      assert.ok(intervals.every(interval => interval > 0), `${label} has no draw bursts`);
+      sample.cpu.sort((a, b) => a - b);
+      const slow = intervals.slice(-Math.max(1, Math.ceil(intervals.length * .01)));
+      const p95 = sample.cpu[Math.ceil(sample.cpu.length * .95) - 1];
+      const cpuP99 = sample.cpu[Math.ceil(sample.cpu.length * .99) - 1];
+      const p99 = intervals[Math.ceil(intervals.length * .99) - 1];
+      const low = 1000 * slow.length / slow.reduce((sum, value) => sum + value, 0);
+      console.log(`GLOBE ${label}: ${sample.cpu.length} callbacks, ${sample.drawTimes.length} draws, CPU p95 ${p95.toFixed(3)} ms, p99 ${cpuP99.toFixed(3)} ms, max ${sample.cpu.at(-1).toFixed(3)} ms, draw p99 ${p99.toFixed(2)} ms, 1% low ${low.toFixed(2)} FPS equivalent`);
+    };
+
+    // Inspect real WebGL output at a fixed pose. Readback runs separately from
+    // the performance samples and is confined to the disposable fixture.
+    const webgl = await evaluate(context, `Boolean(${particleCanvas}.getContext('webgl'))`);
+    if (webgl) {
+      await delay(800);
+      const captureImages = process.env.ANTISCROLL_GLOBE_DISPLACEMENT_PREVIEW === '1';
+      await evaluate(context, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-inspect', { detail: '${captureImages ? 'preview' : ''}' })); true`);
+      await pointerActions([move(viewport.x - 100, viewport.y), move(viewport.x + 100, viewport.y, 30)]);
+      const inspection = JSON.parse(await waitForValue(context,
+        "document.documentElement.getAttribute('data-smoke-globe-inspection')", value => typeof value === 'string' && value.length > 0,
+        'active displacement did not reach the WebGL renderer'));
+      assert.ok(inspection.activePixels > 0 && inspection.changedPixels > 0, 'displacement changes rendered pixels at the same pose');
+      console.log(`PASS globe displacement: ${inspection.changedPixels} changed pixels in WebGL readback`);
+      if (captureImages) {
+        const images = JSON.parse(await evaluate(context, "document.documentElement.getAttribute('data-smoke-globe-images')"));
+        for (const [index, name] of ['active', 'idle'].entries()) {
+          assert.match(images[index], /^data:image\/png;base64,/);
+          const imagePath = path.join(tempRoot, `antiscroll-globe-displacement-${name}.png`);
+          await writeFile(imagePath, Buffer.from(images[index].split(',')[1], 'base64'));
+          console.log(`Captured fixture preview: ${imagePath}`);
+        }
+      }
+    } else {
+      console.log('GLOBE WebGL readback skipped: browser selected the 2D fallback');
+    }
+    await delay(1200);
+    await timingCommand('start');
+    await delay(3000);
+    await reportTiming('IDLE');
+    await evaluate(context, `(() => {
+      const dialog = document.querySelector('#antiscroll-gate').shadowRoot.querySelector('dialog');
+      dialog.dataset.smokeFlickCount = '0';
+      dialog.addEventListener('pointermove', event => {
+        if (event.isTrusted && event.pointerType === 'mouse') {
+          dialog.dataset.smokeFlickCount = String(Number(dialog.dataset.smokeFlickCount) + 1);
+        }
+      }, { once: false });
+      return true;
+    })()`);
+    await timingCommand('start');
+    await pointerActions(Array.from({ length: 40 }, (_, i) => move(viewport.x + (i % 2 ? -100 : 100), viewport.y + (i % 2 ? -45 : 45), 75)));
+    await reportTiming('REPEATED FLICKS');
+    const trustedFlicks = Number(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('dialog').dataset.smokeFlickCount"));
+    assert.ok(trustedFlicks >= 10, `expected repeated trusted pointer movement, got ${trustedFlicks}`);
   }
 
+  if (!globeOnly) {
   const initialDetection = await waitForFixture(context, state => state.detection?.kind === 'unknown', 'initial empty badge was not unknown');
   assert.equal(initialDetection.detection.count, null);
   await evaluate(context, `document.title = '(1) Instagram'; true`);
@@ -1139,6 +1485,9 @@ try {
   console.log(`PASS media observer: actual manifest installed, synthetic response unchanged, discovery ${nativeDocumentSupported ? 'observed' : 'skipped without native document metadata'}`);
   await command('browsingContext.close', { context: mediaContext });
   await command('webExtension.uninstall', { extension: mediaInstall.extension });
+  }
+  }
+  if (!globeOnly) {
   const { origin, extensionId } = await createAuthorizationFixture();
   const authorizationInstall = await command('webExtension.install', {
     extensionData: { type: 'path', path: authorizationExtensionPath },
@@ -1160,11 +1509,83 @@ try {
     if (!optionsContext) await delay(50);
   }
   assert.ok(optionsContext, 'extension options tab opened');
-  const optionsResult = JSON.parse(await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-options-result')", value => Boolean(value && value !== 'null'), 'options page did not report results', 10_000));
+  await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-options-result')",
+    value => Boolean(value && JSON.parse(value)?.ready), 'options page did not initialize', 10_000);
+  const { context: previewContext } = await command('browsingContext.create', { type: 'tab' });
+  const previewScheme = optionsForcedColors ? 'forced-colors' : optionsScheme ?? 'system';
+  await navigateTo(previewContext, '/settings-preview/options/index.html');
+  await waitForValue(previewContext, "Boolean(window.smokeOptionsStorage?.smokeOptions?.ready)", Boolean,
+    'settings preview did not initialize');
+  let optionsCommandId = 0;
+  async function optionsCommand(action, pane) {
+    const id = ++optionsCommandId;
+    await evaluate(previewContext, `browser.storage.local.set(${JSON.stringify({ smokeOptionsCommand: { id, action, pane } })}); true`);
+    const reply = JSON.parse(await waitForValue(previewContext,
+      "JSON.stringify(window.smokeOptionsStorage.smokeOptionsReply ?? null)",
+      value => Boolean(value && JSON.parse(value)?.id === id), `options ${action} did not reply`));
+    assert.ok(!reply.error, `options ${action}: ${reply.error}`);
+    return reply.result;
+  }
+  for (const viewport of [{ width: 1200, height: 900 }, { width: 600, height: 720 }, { width: 320, height: 720 }]) {
+    await setViewport(previewContext, viewport);
+    for (const [pane, name] of ['direct-messages', 'browsing-override', 'diagnostics-section'].entries()) {
+      await optionsCommand('select', pane);
+      const layout = await optionsCommand('snapshot');
+      assert.equal(layout.activeId, name, 'options active category');
+      assert.equal(layout.width, viewport.width, 'options viewport width');
+      assert.equal(layout.height, viewport.height, 'options viewport height');
+      assert.equal(layout.fontLoaded, true, 'bundled Montserrat should be loaded');
+      if (viewport.width > 800) {
+        assert.ok(layout.sidebar.x + layout.sidebar.width <= layout.content.x + 1,
+          'desktop options sidebar should be beside content');
+      } else {
+        assert.ok(layout.sidebar.y + layout.sidebar.height <= layout.content.y + 1,
+          'narrow options sidebar should be above content');
+      }
+      if (optionsScheme) assert.equal(layout.dark, optionsScheme === 'dark', 'options color scheme preference');
+      if (optionsForcedColors) assert.equal(layout.forcedColors, true, 'forced colors should be active');
+      if (!layout.forcedColors) assert.equal(layout.darkCanvas, true, 'AntiScroll should retain its dark canvas');
+      console.log(`OPTIONS ${viewport.width}px ${name}: ${layout.dark ? 'dark' : 'light'}, forced colors ${layout.forcedColors ? 'active' : 'inactive'}, minimum text contrast ${layout.minContrast.toFixed(2)}:1`);
+      await captureViewport(previewContext, `settings-${previewScheme}-${viewport.width}-${name}`);
+    }
+    if (viewport.width === 320) {
+      await optionsCommand('select', 1);
+      await optionsCommand('bottom');
+      await captureViewport(previewContext, `settings-${previewScheme}-320-bottom`);
+      await optionsCommand('clear-status');
+    }
+  }
+  await optionsCommand('navigation');
+  await optionsCommand('select', 0);
+  await optionsCommand('focus-nav');
+  await command('input.performActions', { context: previewContext, actions: [{ type: 'key', id: 'options-keyboard',
+    actions: [{ type: 'keyDown', value: '\uE004' }, { type: 'keyUp', value: '\uE004' }] }] });
+  assert.equal(await evaluate(previewContext, 'document.activeElement?.hash'), '#browsing-override',
+    'Tab should move to the browsing category');
+  await command('input.performActions', { context: previewContext, actions: [{ type: 'key', id: 'options-keyboard',
+    actions: [{ type: 'keyDown', value: '\uE007' }, { type: 'keyUp', value: '\uE007' }] }] });
+  await waitForValue(previewContext,
+    "document.querySelector('.section-nav [aria-current=location]')?.hash",
+    value => value === '#browsing-override', 'Enter did not activate the browsing category');
+  await optionsCommand('select', 2);
+  const focus = await optionsCommand('focus');
+  assert.equal(focus.focused, true, 'diagnostics must be keyboard focusable');
+  await command('input.performActions', { context: previewContext, actions: [{ type: 'key', id: 'options-keyboard',
+    actions: [{ type: 'keyDown', value: ' ' }, { type: 'keyUp', value: ' ' }] }] });
+  assert.equal(await optionsCommand('checked'), true, 'Space should toggle diagnostics');
+  await command('input.performActions', { context: previewContext, actions: [{ type: 'key', id: 'options-keyboard',
+    actions: [{ type: 'keyDown', value: ' ' }, { type: 'keyUp', value: ' ' }] }] });
+  assert.equal(await optionsCommand('checked'), false, 'Space should restore diagnostics');
+  await command('browsingContext.close', { context: previewContext });
+  await evaluate(primary, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-options-command', {
+    detail: ${JSON.stringify(JSON.stringify({ id: ++optionsCommandId, action: 'save' }))}
+  })); true`);
+  const optionsResult = JSON.parse(await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-options-result')", value => Boolean(value && typeof JSON.parse(value)?.passed === 'boolean'), 'options page did not report results', 10_000));
   assert.equal(optionsResult.passed, true, optionsResult.error);
   await command('browsingContext.close', { context: optionsContext });
-  console.log('PASS options: defaults, five word counts, invalid duration, saved settings persisted through reload');
+  console.log('PASS options: desktop and narrow layouts, section navigation, keyboard toggle, defaults, validation and persistence');
 
+  if (!optionsOnly) {
   const authorizationStartedAt = performance.now();
   await navigateTo(primary, '/', 'none');
   const firstAuthorizationFrame = await waitForAuthorization(primary, state => state.firstFrame !== null, 'authorization first frame was not observed');
@@ -1462,6 +1883,9 @@ try {
   await typeText(primary, prompt);
   const typedValue = await evaluate(primary, "document.querySelector('#antiscroll-gate').shadowRoot.getElementById('antiscroll-typing-input').value");
   assert.equal(typedValue, prompt);
+  assert.equal(await evaluate(primary, `${challengeInput}.readOnly`), true, 'completed typing must be locked');
+  await typeText(primary, '\uE003x'); // Backspace and an extra character must leave the completed text intact.
+  assert.equal(await evaluate(primary, `${challengeInput}.value`), prompt, 'completed text must survive further keys');
   const completionState = `JSON.stringify({ disabled: ${startControl}.disabled,
     timer: ${gateShadow}.querySelector('.challenge-timer').textContent,
     feedback: ${gateShadow}.querySelector('.challenge-feedback').textContent,
@@ -1498,6 +1922,8 @@ try {
   await waitForAuthorization(secondary, state => state.stored?.fullDeadline === null && !state.visible && state.bodyInert, 'full expiry did not cover Reels');
   await command('browser.removeUserContext', { userContext });
   console.log('PASS full expiry: forbidden active routes in both tabs covered without refreshing');
+  }
+  }
 } catch (error) {
   console.error(`Smoke assertion failure: ${error.stack ?? error}`);
   if (stderr) console.error(`Zen stderr (tail):\n${stderr.slice(-3000)}`);

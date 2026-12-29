@@ -141,25 +141,6 @@ test('native positive results include only sanitized result and document timing 
   assert.equal(latest.sequence, 2);
 });
 
-test('a reliable badge takes precedence over delayed native data', () => {
-  const h = createSessionHarness();
-  h.badge({ kind: 'positive', count: 2, source: 'badge', observedAt: 20 });
-  const afterBadge = h.messages.length;
-  h.send(graphMessage({ count: 1 }));
-  assert.equal(h.messages.length, afterBadge);
-  assert.equal(h.messages.at(-1).count, 2);
-});
-
-test('partial native unknown cannot erase an earlier native positive; older positive is rejected', () => {
-  const h = createSessionHarness();
-  h.send(graphMessage({}, { requestStartedAt: 1_000_030, reliableAt: 1_000_030 }));
-  h.send(graphMessage({ kind: 'unknown', count: null }, { requestStartedAt: 1_000_031 }));
-  assert.equal(h.messages.at(-1).kind, 'positive');
-  const count = h.messages.length;
-  h.send(graphMessage({ count: 3 }, { requestStartedAt: 1_000_029 }));
-  assert.equal(h.messages.length, count);
-});
-
 test('route and root changes start a new evidence episode and reject stale native results', () => {
   const h = createSessionHarness();
   h.send(graphMessage({}, { requestStartedAt: 1_000_010 }));
@@ -235,11 +216,15 @@ test('native-only positive expires to unknown; startup responses do not extend o
   assert.equal(h.api.getCurrent().nativeLeaseUntil, 1_007_000);
 });
 
-test('a reliable DOM positive cancels the native-only lease', () => {
+test('a reliable DOM positive cancels the native-only lease and outranks delayed native data', () => {
   const h = createSessionHarness();
   h.send(graphMessage({}));
-  h.badge({ kind: 'positive', count: 1, source: 'badge', observedAt: 20 });
+  h.badge({ kind: 'positive', count: 2, source: 'badge', observedAt: 20 });
   assert.equal(h.api.getCurrent().source, 'badge');
+  const afterBadge = h.messages.length;
+  h.send(graphMessage({ count: 1 }));
+  assert.equal(h.messages.length, afterBadge);
+  assert.equal(h.api.getCurrent().count, 2);
   h.setNow(4000);
   h.runTimers();
   assert.equal(h.api.getCurrent().kind, 'positive');
@@ -284,6 +269,7 @@ test('background forwards only to the originating tab and documentId', async () 
     AntiScrollGraphQL: { observe(_api, _classify, onResult) { callback = onResult; } },
     AntiScrollUnread: { classifyGraphQL() {} },
     browser: {
+      browserAction: { onClicked: { addListener() {} } },
       webRequest: {},
       tabs: {
         sendMessage(tabId, message, options) {

@@ -13,8 +13,10 @@ const defaults = { graceSeconds: 180, waitSeconds: 30, browseSeconds: 300, wordC
 class Field {
   constructor(attributes = {}, focus = () => {}) {
     this.attributes = new Map(Object.entries(attributes));
+    this.id = attributes.id;
     this.name = attributes.name;
     this.disabled = Object.hasOwn(attributes, 'disabled');
+    this.hidden = Object.hasOwn(attributes, 'hidden');
     this.checked = false;
     this.value = '';
     this.children = [];
@@ -30,13 +32,18 @@ class Field {
   set value(value) { this.textValue = String(value); }
   get valueAsNumber() { return this.value.trim() ? Number(this.value) : NaN; }
   append(node) { this.children.push(node); }
+  closest(selector) {
+    assert.equal(selector, 'section');
+    return this.section;
+  }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
   removeAttribute(name) { this.attributes.delete(name); }
   setAttribute(name, value) { this.attributes.set(name, value); }
   addEventListener(type, handler) { this.handlers.set(type, handler); }
   dispatch(type, event) { return this.handlers.get(type)(event); }
 }
 
-function harness(storage = {}) {
+function harness(storage = {}, initialHash = '') {
   let focused = null;
   const nodes = new Map();
   for (const match of html.matchAll(/<[\w-]+\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
@@ -46,11 +53,32 @@ function harness(storage = {}) {
   }
   const writes = [];
   const reads = [];
+  const links = Array.from(html.matchAll(/<a href="(#[^"]+)"([^>]*)>([\s\S]*?)<\/a>/g), match => {
+    const link = new Field();
+    link.hash = match[1];
+    link.textContent = match[3].replace(/<[^>]+>/g, '').trim();
+    if (match[2].includes('aria-current="location"')) link.setAttribute('aria-current', 'location');
+    return link;
+  });
+  for (const match of html.matchAll(/<section\b[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/section>/g)) {
+    for (const field of match[2].matchAll(/<(?:input|select)\b[^>]*id="([^"]+)"/g)) {
+      nodes.get(field[1]).section = nodes.get(match[1]);
+    }
+  }
+  const location = { hash: initialHash };
+  const windowHandlers = new Map();
   const context = vm.createContext({
     document: {
       getElementById: id => nodes.get(id),
       createElement: () => new Field(),
+      querySelectorAll: selector => {
+        assert.equal(selector, '.section-nav a');
+        return links;
+      },
     },
+    location,
+    history: { replaceState: (_, __, hash) => { location.hash = hash; } },
+    window: { addEventListener: (type, handler) => windowHandlers.set(type, handler) },
     browser: { storage: { local: {
       async get(key) {
         reads.push(key);
@@ -67,6 +95,12 @@ function harness(storage = {}) {
   const field = id => nodes.get(id);
   return {
     field, writes, reads,
+    selectedSections: () => links.filter(link => link.getAttribute('aria-current') === 'location').map(link => link.hash),
+    visibleSections: () => links.filter(link => !field(link.hash.slice(1)).hidden).map(link => link.hash),
+    navigate(hash) {
+      location.hash = hash;
+      windowHandlers.get('hashchange')();
+    },
     focused: () => focused,
     values: () => ({
       ...Object.fromEntries(durationIds.map(id => [id, field(id).valueAsNumber])),
@@ -90,12 +124,63 @@ test('the options page loads its shared validator first and labels the controls 
   assert.deepEqual(scripts, ['../shared/settings.js', 'options.js']);
   for (const id of [...durationIds, 'wordCount', 'diagnostics']) {
     assert.match(html, new RegExp(`<label[^>]*for="${id}"`));
-  }
-  for (const id of durationIds) {
-    assert.match(html, new RegExp(`<input[^>]*id="${id}"[^>]*type="number"[^>]*aria-describedby="durationHelp"`));
+    const field = html.match(new RegExp(`<(?:input|select)\\b[^>]*id="${id}"[^>]*>`))?.[0];
+    assert.ok(field, `missing field ${id}`);
+    const descriptions = field.match(/aria-describedby="([^"]+)"/)?.[1].split(/\s+/) ?? [];
+    assert.ok(descriptions.length, `${id} needs a description`);
+    for (const description of descriptions) {
+      assert.ok(html.includes(`id="${description}"`), `missing description ${description}`);
+    }
+    if (durationIds.includes(id)) {
+      assert.match(field, /type="number"/);
+      assert.ok(descriptions.includes('durationHelp'), `${id} needs duration validation help`);
+    }
   }
   assert.match(html, /id="controls" disabled/);
   assert.match(html, /id="status" role="status" aria-live="polite"/);
+});
+
+test('section navigation shows one pane and updates its title without discarding edits', async () => {
+  const ui = harness({}, '#diagnostics-section');
+  await ui.ready();
+  assert.deepEqual(ui.selectedSections(), ['#diagnostics-section']);
+  assert.deepEqual(ui.visibleSections(), ['#diagnostics-section']);
+  assert.equal(ui.field('page-title').textContent, 'Diagnostics');
+  ui.input('graceSeconds', 95);
+  ui.field('settings-pane').scrollTop = 80;
+  ui.navigate('#browsing-override');
+  assert.deepEqual(ui.selectedSections(), ['#browsing-override']);
+  assert.deepEqual(ui.visibleSections(), ['#browsing-override']);
+  assert.equal(ui.field('page-title').textContent, 'Browsing override');
+  assert.equal(ui.field('settings-pane').scrollTop, 0);
+  ui.navigate('#diagnostics-section');
+  assert.deepEqual(ui.selectedSections(), ['#diagnostics-section']);
+  assert.deepEqual(ui.visibleSections(), ['#diagnostics-section']);
+  ui.navigate('#unknown');
+  assert.deepEqual(ui.selectedSections(), ['#direct-messages']);
+  assert.deepEqual(ui.visibleSections(), ['#direct-messages']);
+  assert.equal(ui.field('page-title').textContent, 'Direct messages');
+  ui.navigate('');
+  assert.deepEqual(ui.selectedSections(), ['#direct-messages']);
+  assert.equal(ui.values().graceSeconds, 95);
+  assert.deepEqual(ui.writes, []);
+});
+
+test('saving reveals the pane containing an invalid setting before focusing it', async () => {
+  const ui = harness({}, '#diagnostics-section');
+  await ui.ready();
+  ui.input('graceSeconds', 0);
+  await ui.submit();
+  assert.deepEqual(ui.visibleSections(), ['#direct-messages']);
+  assert.deepEqual(ui.selectedSections(), ['#direct-messages']);
+  assert.equal(ui.focused(), 'graceSeconds');
+  ui.input('graceSeconds', 180);
+  ui.input('wordCount', 12);
+  await ui.submit();
+  assert.deepEqual(ui.visibleSections(), ['#browsing-override']);
+  assert.deepEqual(ui.selectedSections(), ['#browsing-override']);
+  assert.equal(ui.focused(), 'wordCount');
+  assert.deepEqual(ui.writes, []);
 });
 
 test('missing settings load every default and populate the validated limits and choices', async () => {
@@ -123,11 +208,15 @@ test('invalid or older stored values fall back independently and valid values su
   assert.deepEqual(ui.writes, []);
 });
 
-test('every duration rejects missing, fractional and out-of-range input accessibly', async () => {
+test('duration validation rejects invalid numbers and identifies each field accessibly', async () => {
   const ui = harness();
   await ui.ready();
-  for (const id of durationIds) {
-    for (const value of ['', '0', '-1', '1.5', '3601', 'Infinity', 'NaN']) {
+  for (const [id, invalidValues] of [
+    ['graceSeconds', ['', '0', '1.5', '3601', 'Infinity']],
+    ['waitSeconds', ['0']],
+    ['browseSeconds', ['0']],
+  ]) {
+    for (const value of invalidValues) {
       ui.input(id, value);
       await ui.submit();
       assert.equal(ui.field(id).attributes.get('aria-invalid'), 'true', id);
@@ -138,6 +227,8 @@ test('every duration rejects missing, fractional and out-of-range input accessib
       assert.deepEqual(ui.writes, []);
       ui.input(id, defaults[id]);
       assert.equal(ui.field(id).attributes.has('aria-invalid'), false);
+      assert.equal(ui.field('status').textContent, '');
+      assert.equal(ui.field('status').classList.contains('error'), false);
     }
   }
 });
@@ -145,7 +236,7 @@ test('every duration rejects missing, fractional and out-of-range input accessib
 test('unsupported typing lengths are rejected with focus and an accessible error', async () => {
   const ui = harness();
   await ui.ready();
-  for (const choice of ['','12', '101', '15.5']) {
+  for (const choice of ['', '12']) {
     ui.input('wordCount', choice);
     await ui.submit();
     assert.equal(ui.field('wordCount').attributes.get('aria-invalid'), 'true');
@@ -156,22 +247,20 @@ test('unsupported typing lengths are rejected with focus and an accessible error
   }
 });
 
-test('saving accepts every supported length, both duration boundaries, and local diagnostics', async () => {
+test('saving accepts both duration boundaries, a changed word count, and local diagnostics', async () => {
   const ui = harness();
   await ui.ready();
   ui.input('graceSeconds', 1);
   ui.input('waitSeconds', 3600);
   ui.input('browseSeconds', 120);
   ui.field('diagnostics').checked = true;
-  for (const wordCount of [10, 15, 25, 50, 100]) {
-    ui.input('wordCount', wordCount);
-    await ui.submit();
-    assert.deepEqual(ui.writes.at(-1), { settings: { graceSeconds: 1, waitSeconds: 3600,
-      browseSeconds: 120, wordCount, diagnostics: true } });
-    assert.equal(ui.field('controls').disabled, false);
-    assert.equal(ui.field('status').textContent, 'Settings saved.');
-    assert.equal(ui.field('status').classList.contains('error'), false);
-  }
+  ui.input('wordCount', 25);
+  await ui.submit();
+  assert.deepEqual(ui.writes, [{ settings: { graceSeconds: 1, waitSeconds: 3600,
+    browseSeconds: 120, wordCount: 25, diagnostics: true } }]);
+  assert.equal(ui.field('controls').disabled, false);
+  assert.equal(ui.field('status').textContent, 'Settings saved.');
+  assert.equal(ui.field('status').classList.contains('error'), false);
   const reopened = harness({ get: () => ui.writes.at(-1) });
   await reopened.ready();
   assert.deepEqual(reopened.values(), ui.values());

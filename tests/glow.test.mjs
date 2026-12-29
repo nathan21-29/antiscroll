@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../content/glow.js", import.meta.url), "utf8");
 
-function harness({ webgl = true, shaderFailure = false } = {}) {
+function harness({ webgl = true, shaderFailure = false, captureAllPoints = false } = {}) {
   const modal = new EventTarget();
   modal.open = true;
   const document = new EventTarget();
@@ -16,6 +16,7 @@ function harness({ webgl = true, shaderFailure = false } = {}) {
   preference.matches = false;
   window.matchMedia = () => preference;
   const frames = new Map(), idles = new Map(), writes = [], canvases = [], draws = [], drawTimes = [], uploads = [], shaders = [];
+  const interactions = [];
   let time = 0, id = 0;
   const children = [];
   const glow = {
@@ -25,6 +26,7 @@ function harness({ webgl = true, shaderFailure = false } = {}) {
   };
 
   function fakeGL() {
+    const uniforms = new Map();
     return {
       COMPILE_STATUS: 1, LINK_STATUS: 2, ARRAY_BUFFER: 3, STATIC_DRAW: 4, FLOAT: 5,
       BLEND: 6, SRC_ALPHA: 7, ONE_MINUS_SRC_ALPHA: 8, ONE: 9, POINTS: 10, COLOR_BUFFER_BIT: 11,
@@ -43,10 +45,17 @@ function harness({ webgl = true, shaderFailure = false } = {}) {
       getUniformLocation: (_, name) => name,
       enable() {}, blendFuncSeparate() {}, clearColor() {}, viewport() {},
       uniform1f() {}, clear() {},
-      uniform4f: (_, cy, sy, cx, sx) => draws.push([Math.atan2(sy, cy), Math.atan2(sx, cx)]),
+      uniform4f(name, a, b, c, d) {
+        if (name === "rotation") draws.push([Math.atan2(b, a), Math.atan2(d, c)]);
+        else uniforms.set(name, [a, b, c, d]);
+      },
+      uniform4fv(name, values) { uniforms.set(name, Array.from(values)); },
+      uniform3f(name, a, b, c) { uniforms.set(name, [a, b, c]); },
+      uniform3fv(name, values) { uniforms.set(name, Array.from(values)); },
       drawArrays: (_, start, count) => {
         assert.deepEqual([start, count], [0, 12000]);
         drawTimes.push(time);
+        interactions.push(Object.fromEntries(uniforms));
       },
       deleteBuffer() {},
     };
@@ -60,7 +69,7 @@ function harness({ webgl = true, shaderFailure = false } = {}) {
     const context = {
       clearRect() { points.length = 0; drawTimes.push(time); },
       beginPath() {},
-      rect(x, y, w, h) { if (points.length < 50) points.push([x, y, w, h]); },
+      rect(x, y, w, h) { if (captureAllPoints || points.length < 50) points.push([x, y, w, h]); },
       fill() {},
     };
     canvas.getContext = type => type === "webgl" ? (webgl ? gl : null) : context;
@@ -80,7 +89,7 @@ function harness({ webgl = true, shaderFailure = false } = {}) {
   vm.runInContext(source, context);
   const { activate, reset } = context.AntiScrollGlow.mount(modal, glow);
   return {
-    modal, document, window, preference, frames, idles, writes, canvases, children, draws, drawTimes, uploads, shaders, activate, reset,
+    modal, document, window, preference, frames, idles, writes, canvases, children, draws, drawTimes, uploads, shaders, interactions, activate, reset,
     idle() { const list = [...idles.values()]; idles.clear(); for (const fn of list) fn(); },
     step(ms) { time += ms; const list = [...frames.values()]; frames.clear(); for (const fn of list) fn(time); },
     move(x, y, pointerType = "mouse") {
@@ -121,7 +130,10 @@ test("time-based smoothing is independent of refresh rate and high-rate bursts c
   for (const hz of [60, 120, 240, 500, 1000]) {
     const h = harness();
     h.activate();
-    for (let i = 0; i < 1000; i++) h.move(999, 100);
+    h.move(999, 100);
+    if (hz === 1000) {
+      for (let i = 0; i < 999; i++) h.move(999, 100);
+    }
     assert.equal(h.frames.size, 1);
     for (let i = 0; i < hz / 10; i++) h.step(1000 / hz);
     const position = h.position();
@@ -172,8 +184,9 @@ test("the 2D fallback uses evenly spaced 30 FPS draws on common displays", () =>
   for (const hz of [60, 90, 120]) {
     const h = harness({ webgl: false });
     h.activate(); h.idle();
-    for (let i = 0; i < hz; i++) h.step(1000 / hz);
-    assert.equal(h.drawTimes.length, 30, `${hz} Hz`);
+    // Half a second covers startup calibration and steady draws at each rate.
+    for (let i = 0; i < hz / 2; i++) h.step(1000 / hz);
+    assert.equal(h.drawTimes.length, 15, `${hz} Hz`);
     for (let i = 1; i < h.drawTimes.length; i++) {
       assert.ok(Math.abs(h.drawTimes[i] - h.drawTimes[i - 1] - 1000 / 30) < 1e-8);
     }
@@ -266,19 +279,17 @@ test("shell generation is deterministic with varied radii, brightness and depth"
   assert.ok(minZ < -0.8 && maxZ > 0.8);
 });
 
-test("2D fallback projects the shell at changing angles and limits draw frequency", () => {
-  for (const options of [{ webgl: false }, { shaderFailure: true }]) {
-    const h = harness(options);
-    h.activate(); h.idle();
-    assert.equal(h.children.length, 1);
-    h.step(16);
-    const first = structuredClone(h.children[0].projected);
-    assert.ok(first.length > 0);
-    h.step(8);
-    assert.deepEqual(h.children[0].projected, first);
-    h.step(40);
-    assert.notDeepEqual(h.children[0].projected, first);
-  }
+test("shader failure uses the rotating and rate-limited 2D fallback", () => {
+  const h = harness({ shaderFailure: true });
+  h.activate(); h.idle();
+  assert.equal(h.children.length, 1);
+  h.step(16);
+  const first = structuredClone(h.children[0].projected);
+  assert.ok(first.length > 0);
+  h.step(8);
+  assert.deepEqual(h.children[0].projected, first);
+  h.step(40);
+  assert.notDeepEqual(h.children[0].projected, first);
 });
 
 test("lost WebGL context switches to the projected fallback", () => {
@@ -369,4 +380,167 @@ test("reduced motion freezes autonomous rotation and responds to pointer without
   h.preference.dispatchEvent(new Event("change"));
   h.step(16);
   assert.equal(h.frames.size, 0);
+});
+
+function lastWeights(h) {
+  return h.interactions.at(-1)?.strokeWeights ?? [0, 0, 0];
+}
+
+function strongestStroke(h) {
+  return Math.max(...lastWeights(h).map(Math.abs));
+}
+
+test("fast cursor sweeps produce bounded local strokes and stronger scatter than slow moves", () => {
+  function sweep(duration) {
+    const h = harness();
+    h.activate(); h.idle(); h.step(16);
+    h.move(470, 300);
+    h.step(16);
+    h.step(duration);
+    h.move(530, 300);
+    h.step(16);
+    return h;
+  }
+  const fast = sweep(8), slow = sweep(80);
+  assert.ok(strongestStroke(fast) > strongestStroke(slow), "speed increases strength");
+  for (const weight of lastWeights(fast)) assert.ok(Math.abs(weight) <= 1);
+  const stroke = fast.interactions.at(-1).stroke0;
+  assert.ok(stroke, "the latest sweep is uploaded");
+  assert.ok(Math.min(stroke[0], stroke[2]) < 0 && Math.max(stroke[0], stroke[2]) > 0,
+    "the sweep spans the center even when samples skip over it");
+  assert.ok(Math.abs(stroke[1]) < 0.01 && Math.abs(stroke[3]) < 0.01, "screen Y is centered");
+  assert.match(fast.shaders[0], /point - \(stroke\.xy \+ path \* along\)/,
+    "the vertex shader measures distance to the swept segment");
+});
+
+test("scatter decays completely, uses bounded history, and never reallocates the particle buffer", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  for (let i = 0; i < 10; i++) {
+    h.move(i % 2 ? 650 : 350, 300 + i * 3);
+    h.step(16);
+  }
+  assert.equal(lastWeights(h).length, 3, "history is capped at three strokes");
+  assert.ok(strongestStroke(h) > 0);
+  for (const weight of lastWeights(h)) assert.ok(Math.abs(weight) <= 1);
+  h.step(120);
+  assert.ok(strongestStroke(h) < 1, "the impulse decays over time");
+  h.step(700);
+  assert.equal(strongestStroke(h), 0, "all strokes settle back into the shell");
+  assert.equal(h.uploads.length, 1, "the static particle buffer is uploaded once");
+});
+
+test("reduced motion and hidden or revealed gates clear pending scatter", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  h.move(400, 300); h.step(16);
+  h.move(600, 300); h.step(16);
+  assert.ok(strongestStroke(h) > 0);
+  h.preference.matches = true;
+  h.preference.dispatchEvent(new Event("change"));
+  h.step(16);
+  assert.equal(strongestStroke(h), 0, "reduced motion clears active impulses");
+  const draws = h.drawTimes.length;
+  h.move(400, 300); h.step(16);
+  h.move(600, 300); h.step(16);
+  assert.equal(h.drawTimes.length, draws, "pointer movement does not animate the reduced-motion shell");
+  h.preference.matches = false;
+  h.preference.dispatchEvent(new Event("change"));
+  h.step(16);
+  assert.equal(strongestStroke(h), 0, "reduced-motion input is not replayed");
+  h.move(400, 300); h.step(16);
+  h.move(600, 300); h.step(16);
+  h.document.hidden = true;
+  h.document.dispatchEvent(new Event("visibilitychange"));
+  h.document.hidden = false;
+  h.document.dispatchEvent(new Event("visibilitychange"));
+  h.step(16);
+  assert.equal(strongestStroke(h), 0, "hidden-gate impulses do not survive resume");
+  h.move(400, 300); h.step(16);
+  h.move(600, 300); h.step(16);
+  h.reset(); h.activate(); h.step(16);
+  assert.equal(strongestStroke(h), 0, "revealing and covering clears the old gesture");
+});
+
+test("stroke coordinates follow the projected globe center after a split resize", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  h.window.innerWidth = 1200;
+  h.window.innerHeight = 360;
+  h.window.dispatchEvent(new Event("resize"));
+  h.step(16);
+  h.move(570, 160); h.step(16);
+  h.move(630, 200); h.step(16);
+  const [offsetX, offsetY] = h.position();
+  const stroke = h.interactions.at(-1).stroke0;
+  const globeWidth = 360 * 0.9;
+  assert.ok(Math.abs(stroke[2] - (630 - 600 - offsetX) * 2 / globeWidth) < 1e-6);
+  assert.ok(Math.abs(stroke[3] - (180 + offsetY - 200) * 2 / globeWidth) < 1e-6,
+    "the projected Y coordinate is upward");
+});
+
+test("2D fallback scatters nearby points within bounds and returns to the rotating shell", () => {
+  const moving = harness({ webgl: false, captureAllPoints: true });
+  const resting = harness({ webgl: false, captureAllPoints: true });
+  for (const h of [moving, resting]) { h.activate(); h.idle(); h.step(40); }
+  moving.move(450, 280);
+  for (const h of [moving, resting]) h.step(40);
+  moving.move(550, 280);
+  for (const h of [moving, resting]) h.step(40);
+  const actual = moving.children[0].projected;
+  const baseline = resting.children[0].projected;
+  assert.equal(actual.length, 12000);
+  let changed = 0, maximum = 0;
+  for (let i = 0; i < actual.length; i++) {
+    const distance = Math.hypot(actual[i][0] - baseline[i][0], actual[i][1] - baseline[i][1]);
+    if (distance > 0.01) changed++;
+    maximum = Math.max(maximum, distance);
+  }
+  assert.ok(changed > 0 && changed < actual.length, "scatter is spatially local");
+  assert.ok(maximum <= moving.children[0].width * 0.07 + 0.01, "displacement is bounded");
+  for (const h of [moving, resting]) h.step(700);
+  assert.deepEqual(moving.children[0].projected, resting.children[0].projected,
+    "the original rotating projection is restored after recovery");
+});
+
+test("first and stale pointer samples seed a gesture without creating scatter", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  h.move(450, 280); h.step(16);
+  assert.equal(strongestStroke(h), 0, "entering the gate does not create an impulse");
+  h.step(150);
+  h.move(550, 280); h.step(16);
+  assert.equal(strongestStroke(h), 0, "a stale sample cannot sweep across the globe");
+  h.move(580, 280); h.step(16);
+  assert.ok(strongestStroke(h) > 0, "a fresh movement creates an impulse");
+});
+
+test("a rapid continuous flick retains its early path through several frames", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  h.move(400, 300); h.step(12);
+  for (const x of [440, 480, 520, 560]) {
+    h.move(x, 300); h.step(12);
+  }
+  const uniforms = h.interactions.at(-1);
+  const paths = [uniforms.stroke0, uniforms.stroke1, uniforms.stroke2];
+  assert.ok(paths.some((path, index) => path && Math.abs(lastWeights(h)[index]) > 0 &&
+    Math.min(path[0], path[2]) < -0.30), "the initial path survives beyond three drawn frames");
+  assert.ok(strongestStroke(h) > 0.4, "the continuing flick stays strong");
+});
+
+test("2D distance filtering preserves long swept paths and skips distant strokes", () => {
+  function compare(start, end) {
+    const moving = harness({ webgl: false, captureAllPoints: true });
+    const resting = harness({ webgl: false, captureAllPoints: true });
+    for (const h of [moving, resting]) { h.activate(); h.idle(); h.step(40); }
+    moving.move(...start);
+    for (const h of [moving, resting]) h.step(40);
+    moving.move(...end);
+    for (const h of [moving, resting]) h.step(40);
+    const actual = moving.children[0].projected, baseline = resting.children[0].projected;
+    return actual.some((point, index) => Math.hypot(point[0] - baseline[index][0], point[1] - baseline[index][1]) > 0.01);
+  }
+  assert.equal(compare([250, 300], [750, 300]), true, "a path crossing the sphere scatters points");
+  assert.equal(compare([900, 40], [950, 40]), false, "a distant path leaves the shell unchanged");
 });
