@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "AntiScroll Live Observer (temporary)",
+  "version": "0.1.0",
+  "description": "In-memory anonymous DM unread diagnostics",
+  "permissions": ["https://www.instagram.com/*", "https://instagram.com/*", "webRequest", "webRequestBlocking"],
+  "background": {"scripts": ["unread.js", "account.js", "graphql.js", "background.js"]},
+  "content_scripts": [
+    {"matches": ["https://www.instagram.com/*", "https://instagram.com/*"], "js": ["detection.js", "content.js"], "run_at": "document_start", "all_frames": false}
+  ],
+  "options_ui": {"page": "events.html", "open_in_tab": true},
+  "browser_action": {"default_title": "Read live diagnostics"},
+  "browser_specific_settings": {"gecko": {"id": "antiscroll-temporary-live-observer@local"}}
+}

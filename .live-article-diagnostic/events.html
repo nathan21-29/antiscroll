@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>AntiScroll article diagnostic</title>
+<h1>AntiScroll article diagnostic</h1>
+<p>Anonymous in-memory events, last 150, newest first. Updates each second. Events are tagged with the most recently marked control observer-wide, across Instagram tabs. Use one active Instagram test tab; documentTag and episode distinguish anonymous document episodes when reviewing copied logs. Submit candidates correlate trusted Enter or a nearby button click with later article/status changes. Multiple candidate types can share one anonymous, document-local intentId when observed within ten seconds of the action. They are exploratory evidence, not proof of a successful send. Message text, form values, labels, row ID values, and network responses are not exported or persisted. The observer compares bounded DOM marker values in isolated memory. Select and mark a control before performing it in Instagram. Use Ctrl+A then Ctrl+C to copy the displayed log.</p>
+<label for="control">Control</label>
+<select id="control">
+  <option value="baseline">Baseline</option>
+  <option value="send">Successful outgoing message</option>
+  <option value="failed-send">Failed or cancelled outgoing message</option>
+  <option value="receive">Incoming message while conversation is open</option>
+  <option value="incoming-no-badge">Incoming while badge stays zero</option>
+  <option value="typing">Typing without sending</option>
+  <option value="receipt">Read receipt</option>
+  <option value="reaction">Reaction or unsend</option>
+  <option value="older-history">Scroll older history</option>
+  <option value="reload">Reload</option>
+  <option value="thread-switch">Switch conversations</option>
+  <option value="media">Open shared media</option>
+  <option value="notification">Non-DM notification</option>
+  <option value="other">Other control</option>
+</select>
+<button type="button" id="mark">Mark control start</button>
+<span id="marked" role="status"></span>
+<pre id="events">Waiting for events.</pre>
+<script src="events.js"></script>
+</html>

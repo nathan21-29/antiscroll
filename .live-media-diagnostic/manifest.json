@@ -1,0 +1,17 @@
+{
+  "manifest_version": 2,
+  "name": "AntiScroll Media Observer (temporary)",
+  "version": "0.1.0",
+  "description": "Anonymous in-memory conversation structure and media diagnostics",
+  "permissions": ["webRequest", "https://www.instagram.com/*", "https://instagram.com/*"],
+  "background": {"scripts": ["native-discovery.js", "background.js"]},
+  "content_scripts": [{
+    "matches": ["https://www.instagram.com/*", "https://instagram.com/*"],
+    "js": ["routes.js", "content.js"],
+    "all_frames": false,
+    "run_at": "document_start"
+  }],
+  "options_ui": {"page": "events.html", "open_in_tab": true},
+  "browser_action": {"default_title": "Read anonymous media diagnostics"},
+  "browser_specific_settings": {"gecko": {"id": "antiscroll-temporary-media-observer@local"}}
+}

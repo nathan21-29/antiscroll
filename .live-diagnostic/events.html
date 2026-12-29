@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AntiScroll live diagnostic</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 2rem auto; max-width: 70rem; padding: 0 1rem; }
+  fieldset { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
+  button, select { font: inherit; padding: .4rem .65rem; }
+  #events, #export { box-sizing: border-box; width: 100%; }
+  #events { min-height: 18rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #export { min-height: 8rem; }
+</style>
+<h1>AntiScroll live diagnostic</h1>
+<p>Anonymous in-memory events. Markers are fixed labels with local elapsed time; they do not inspect or change Instagram. Use one active Instagram test tab and let each response settle before copying the export.</p>
+<p>Mark each action <strong>before</strong> doing it. For account continuity, establish account A with a cold load or unread reload, mark and switch A to B, wait for the companion response, then mark and switch B to A and wait again. Account-continuity entries contain only baseline/same/different/missing/stale categories and relative timings; they never contain account names or identifiers.</p>
+<fieldset aria-label="Record a control">
+  <legend>Mark the next control</legend>
+  <label for="marker">Control</label>
+  <select id="marker">
+    <option value="cold-home">Cold home load</option>
+    <option value="unread-reload">Reload with unread DM</option>
+    <option value="positive-arrival">Unread DM arrives</option>
+    <option value="read-last">Read last unread DM</option>
+    <option value="non-dm-notification">Non-DM notification</option>
+    <option value="account-switch-a-to-b">Switch account A to B</option>
+    <option value="account-switch-b-to-a">Switch account B to A</option>
+  </select>
+  <button id="mark" type="button">Mark next control</button>
+  <button id="clear" type="button">Clear events</button>
+</fieldset>
+<p id="status" role="status" aria-live="polite">Waiting for events.</p>
+<pre id="events" aria-label="Recent events"></pre>
+<label for="export">JSON export (select and copy if clipboard access is unavailable)</label>
+<textarea id="export" readonly spellcheck="false"></textarea>
+<button id="copy" type="button">Copy JSON</button>
+<script src="events.js"></script>
+</html>
