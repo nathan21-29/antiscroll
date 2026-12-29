@@ -81,6 +81,7 @@ function harness(initialPath = thread) {
     AntiScrollGate: {
       cover(message) { gate.covered = true; gate.message = message; },
       reveal() { gate.covered = false; gate.reveals += 1; },
+      isCovered() { return gate.covered; },
       setRecovery(callback) { gate.recovery = callback; },
       mountChallenge(callbacks) {
         gate.challenge = callbacks;
@@ -312,6 +313,21 @@ test('same-route shared-media recovery is offered only for trusted clicks and re
   assert.deepEqual(h.routeActions, [['replace', thread]], 'stale recovery callback cannot navigate after expiry');
   h.runTimers();
   assert.equal(h.gate.recovery, null);
+});
+
+test('a challenge on a covered page survives local DM grace expiry', async () => {
+  const h = harness('/explore/');
+  await h.reply(h.latestHello(), access('DM_GRACE', 1, timeOrigin + 1000));
+  assert.equal(h.gate.covered, true);
+  assert.equal(h.gate.available, true);
+  h.setClock(1001);
+  h.runTimers();
+  assert.equal(h.gate.covered, true);
+  assert.equal(h.gate.available, true);
+  await h.reply(h.latestHello(), access('BLOCKED', 2));
+  assert.equal(h.gate.covered, true);
+  assert.equal(h.gate.available, true);
+  assert.equal(h.gate.reveals, 0);
 });
 
 test('native-only lease expires on foreground reconciliation and revalidates before further reveal', async () => {

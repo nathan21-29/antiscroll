@@ -92,7 +92,9 @@
       return;
     }
     if (localDeadline !== null && (deadlineExpired || remainingTime() <= 0)) {
-      challenge.setAvailable(false);
+      // A challenge already visible on a disallowed route is independent of
+      // the expiring DM grant. Preserve its draft while revalidating access.
+      if (!gate.isCovered()) challenge.setAvailable(false);
       gate.setRecovery(null);
       cover("Your access window has ended.");
       navigation.reconcile({ ...access, mode: "BLOCKED", deadline: null });
