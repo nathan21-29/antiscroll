@@ -6,16 +6,32 @@
   } = AntiScrollRoutes;
   const dmModes = new Set(["DM_UNREAD", "DM_GRACE", "TEMP_DM"]);
   const distractionRoutes = new Set(["home", "explore", "reels", "post", "reel"]);
+  const conversationArticle = "[role='article'][aria-labelledby][tabindex]";
+  const dialog = "[role='dialog'],[role='alertdialog'],dialog,[aria-modal='true']";
   const dmMessage = "DM-only access. Continue anyway to browse Instagram.";
   const mediaMessage = "This shared media viewer needs browsing access.";
 
+  function accessDeadline(snapshot) {
+    return snapshot?.deadline ?? snapshot?.nativeLeaseUntil ?? null;
+  }
+
   function accessMode(snapshot, now) {
-    if (snapshot?.mode === "DM_UNREAD" && snapshot.deadline === null) return "DM_UNREAD";
-    if (Number.isFinite(snapshot?.deadline) && snapshot.deadline > now) return snapshot.mode;
+    const deadline = accessDeadline(snapshot);
+    if (snapshot?.mode === "DM_UNREAD" && deadline === null) return "DM_UNREAD";
+    if (Number.isFinite(deadline) && deadline > now) return snapshot.mode;
     return "BLOCKED";
   }
 
-  function create({ cover, navigate, onRouteChange, isConversationMediaLink = () => false }) {
+  function isConversationMediaLink(anchor, path) {
+    // Native conversation rows were observed with this semantic article
+    // structure. Require the actual link to be contained in the clicked row.
+    // Generic preview buttons and links in a dialog cannot prove ownership.
+    const article = path.find(node => node?.matches?.(conversationArticle));
+    return anchor.isConnected && article?.contains(anchor) &&
+      document.documentElement?.contains(article) && !path.some(node => node?.matches?.(dialog));
+  }
+
+  function create({ cover, navigate, onRouteChange }) {
     let snapshot = null;
     let mediaGrant = null;
     let heldMediaOrigin = null;
@@ -34,7 +50,7 @@
       if (mode === "FULL") return route.kind !== "external";
       if (!dmModes.has(mode)) return false;
       if (isDmRoute(route)) return heldMediaOrigin !== route.origin + route.path;
-      return reconcileMediaGrant(mediaGrant, route, now).allowed;
+      return reconcileMediaGrant(mediaGrant, route, now, accessDeadline(snapshot)).allowed;
     }
 
     function reconcile(nextSnapshot) {
@@ -55,9 +71,13 @@
         return false;
       }
 
+      return reconcileDMRoute(route, now, enteredDM);
+    }
+
+    function reconcileDMRoute(route, now, enteredDM = false) {
       const routeIdentity = route.origin + route.path;
       if (heldMediaOrigin !== routeIdentity) heldMediaOrigin = null;
-      const result = reconcileMediaGrant(mediaGrant, route, now);
+      const result = reconcileMediaGrant(mediaGrant, route, now, accessDeadline(snapshot));
       mediaGrant = result.grant;
       if (heldMediaOrigin) {
         cover(mediaMessage);
@@ -85,8 +105,17 @@
         mediaGrant = null;
         heldMediaOrigin = null;
         cover();
-      } else if (!mayReveal(currentRoute(), Date.now())) {
-        cover(dmMessage);
+      } else {
+        const route = currentRoute();
+        const now = Date.now();
+        // Consume provenance on each committed route, before the controller's
+        // asynchronous authorization revalidation. Rapid history changes
+        // must not make an intervening unrelated route invisible to the guard.
+        if (dmModes.has(accessMode(snapshot, now))) {
+          reconcileDMRoute(route, now);
+        } else if (!mayReveal(route, now)) {
+          cover(dmMessage);
+        }
       }
       onRouteChange();
     }
@@ -122,7 +151,8 @@
       const now = Date.now();
       if (!dmModes.has(accessMode(snapshot, now)) || !event.isTrusted || event.defaultPrevented ||
           event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-      const anchor = event.composedPath().find(node => node?.matches?.("a[href]"));
+      const path = event.composedPath();
+      const anchor = path.find(node => node?.matches?.("a[href]"));
       if (!anchor || anchor.hasAttribute("download")) return;
       const target = anchor.target || document.querySelector("base[target]")?.target;
       if (target && target.toLowerCase() !== "_self") return;
@@ -131,21 +161,15 @@
       if (destination.kind === "external") return;
       const source = currentRoute();
       if (isMediaRoute(destination) && isDmRoute(source)) {
-        // Require a separately verified conversation-message predicate. Keep
-        // the gate over the originating route while the viewer opens; URL
-        // identity alone cannot authorize a same-URL overlay.
-        let trusted = false;
-        try {
-          trusted = source.kind === "thread" && isConversationMediaLink(anchor, event);
-        } catch {
-          // A missing or changed conversation layout cannot prove ownership.
-        }
+        // Keep the gate over the originating route while the viewer opens;
+        // URL identity alone cannot authorize a same-URL overlay.
+        const trusted = source.kind === "thread" && isConversationMediaLink(anchor, path);
         mediaGrant = createMediaGrant({
           origin: location.href,
           destination: anchor.href,
           trusted,
           now,
-          deadline: snapshot.deadline,
+          deadline: accessDeadline(snapshot),
         });
         heldMediaOrigin = source.origin + source.path;
         cover(mediaMessage);

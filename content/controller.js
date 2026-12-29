@@ -21,6 +21,7 @@
   let root = document.documentElement;
   let pathname = location.pathname;
   let current = unread.getCurrent();
+  let reliableAt = null;
 
   async function send(type, fields = {}) {
     if (!current) return Promise.resolve(null);
@@ -80,7 +81,7 @@
   }
 
   function remainingTime() {
-    return Math.min(access.deadline - Date.now(), monotonicDeadline - performance.now());
+    return Math.min(localDeadline - Date.now(), monotonicDeadline - performance.now());
   }
 
   function reconcile() {
@@ -90,7 +91,7 @@
       checking();
       return;
     }
-    if (timedModes.has(access.mode) && (deadlineExpired || remainingTime() <= 0)) {
+    if (localDeadline !== null && (deadlineExpired || remainingTime() <= 0)) {
       challenge.setAvailable(false);
       gate.setRecovery(null);
       cover("Your access window has ended.");
@@ -101,7 +102,7 @@
       }
       return;
     }
-    if (timedModes.has(access.mode)) {
+    if (localDeadline !== null) {
       deadlineTimer = setTimeout(reconcile, Math.max(0, remainingTime()));
     }
     if (access.mode === "CHECKING") {
@@ -125,7 +126,7 @@
 
   function recoverHeldMedia() {
     if (!active || awaiting || !access ||
-        (timedModes.has(access.mode) && (deadlineExpired || remainingTime() <= 0))) return;
+        (localDeadline !== null && (deadlineExpired || remainingTime() <= 0))) return;
     const path = navigation.heldMediaRecoveryPath();
     if (!path) return;
     if (location.pathname === path && !location.search) location.reload();
@@ -136,12 +137,14 @@
     const snapshot = message?.snapshot;
     return message?.type === "antiscroll:access" && typeof message.instance === "string" &&
       Number.isSafeInteger(message.revision) && message.revision >= 0 && modes.has(snapshot?.mode) &&
-      (timedModes.has(snapshot.mode) ? Number.isFinite(snapshot.deadline) : snapshot.deadline === null);
+      (timedModes.has(snapshot.mode) ? Number.isFinite(snapshot.deadline) : snapshot.deadline === null) &&
+      (snapshot.nativeLeaseUntil === undefined ||
+        (snapshot.mode === "DM_UNREAD" && Number.isFinite(snapshot.nativeLeaseUntil)));
   }
 
   function applyAccess(message) {
     if (instance === message.instance && message.revision < revision) return;
-    const deadline = message.snapshot.deadline;
+    const deadline = message.snapshot.deadline ?? message.snapshot.nativeLeaseUntil ?? null;
     if (deadline !== localDeadline) {
       localDeadline = deadline;
       monotonicDeadline = deadline === null ? null : performance.now() + Math.max(0, deadline - Date.now());
@@ -185,13 +188,18 @@
 
   function sync() {
     if (!active || !current) return;
+    // A throttled timer may not yet have downgraded an expired native-only
+    // result. Reconcile before every handshake, not only on visibilitychange.
+    const before = requestSerial;
+    unread.reconcile();
+    if (requestSerial !== before) return;
     clearTimeout(retryTimer);
     const attempt = ++requestSerial;
-    const { sequence, kind, source, observedAt, decisionLatencyMs, nativeLeaseUntil } = current;
+    const { sequence, kind, count, source, nativeLeaseUntil } = current;
     // Include the current ordered observation in each handshake so a newly
     // restarted background can safely register the document again.
-    send("hello", { sequence, kind, source, ...(nativeLeaseUntil !== undefined ? { nativeLeaseUntil } : {}),
-      reliableAt: performance.timeOrigin + observedAt - (source === "graphql" ? decisionLatencyMs : 0) })
+    send("hello", { sequence, kind, count, source, ...(nativeLeaseUntil !== undefined ? { nativeLeaseUntil } : {}),
+      reliableAt })
       .then(message => {
         if (!active || attempt !== requestSerial || revalidateDocument()) return;
         if (!validAccess(message)) {
@@ -222,8 +230,22 @@
   });
 
   unread.subscribe(result => {
+    const lostPositive = current?.kind === "positive" && result.kind === "unknown";
+    // Title-only changes can advance the observation sequence without making
+    // an unchanged badge newly reliable. Preserve its original signal time,
+    // including when a background restart loses its per-document history.
+    if (reliableAt === null || result.kind !== current?.kind || result.source !== current?.source ||
+        result.count !== current?.count) {
+      reliableAt = performance.timeOrigin + result.observedAt -
+        (result.source === "graphql" ? result.decisionLatencyMs : 0);
+    }
     current = result;
-    if (!revalidateDocument()) sync();
+    if (revalidateDocument()) return;
+    // An indefinite DM grant based on this document's evidence must be
+    // revalidated when that evidence disappears. The background may still
+    // authorize DM access from another document or an active fallback.
+    if (active && !awaiting && lostPositive && access?.mode === "DM_UNREAD") beginRevalidation();
+    sync();
   });
 
   const rootObserver = new MutationObserver(() => {

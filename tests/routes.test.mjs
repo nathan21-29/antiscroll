@@ -124,10 +124,44 @@ test('a grant is bounded by its pending opening window and the parent deadline',
     allowed: false, grant: null, returnTo: null,
   });
   const short = makeGrant({ deadline: 3000 });
-  assert.equal(short.openBy, 3000);
+  assert.equal(short.openBy, 16_000);
   assert.equal(reconcileMediaGrant(short, route(reel), 3000).allowed, false);
   const unread = makeGrant({ deadline: null });
   assert.equal(reconcileMediaGrant(unread, route(reel), 15_999).allowed, true);
+});
+
+test('a continuously valid parent deadline can change without changing exact media provenance', () => {
+  const opened = reconcileMediaGrant(makeGrant({ deadline: 3000 }), route(reel), 2000).grant;
+  const extended = reconcileMediaGrant(opened, route(reel), 2500, 5000);
+  assert.equal(extended.allowed, true);
+  assert.equal(extended.grant.deadline, 5000);
+  const unread = reconcileMediaGrant(extended.grant, route(reel), 4000, null);
+  assert.equal(unread.allowed, true);
+  assert.equal(unread.grant.deadline, null);
+  assert.equal(reconcileMediaGrant(unread.grant, route(reel), 5001).allowed, true);
+  assert.deepEqual(reconcileMediaGrant(unread.grant, route('/reel/Other/'), 5001), {
+    allowed: false, grant: null, returnTo: thread,
+  });
+});
+
+test('a renewed pending grant can open after its original deadline but never after its click cap', () => {
+  const pending = makeGrant({ deadline: 3000 });
+  const extended = reconcileMediaGrant(pending, route(thread), 2500, 20_000).grant;
+  assert.equal(extended.openBy, 16_000);
+  assert.equal(reconcileMediaGrant(extended, route(reel), 15_999).allowed, true);
+  assert.equal(reconcileMediaGrant(extended, route(reel), 16_000, null).allowed, false);
+});
+
+test('a new parent deadline cannot revive an already expired media grant', () => {
+  const pending = makeGrant({ deadline: 3000 });
+  const opened = reconcileMediaGrant(pending, route(reel), 2000).grant;
+  for (const grant of [pending, opened]) {
+    for (const deadline of [5000, null]) {
+      assert.deepEqual(reconcileMediaGrant(grant, route(reel), 3000, deadline), {
+        allowed: false, grant: null, returnTo: null,
+      });
+    }
+  }
 });
 
 test('a direct or external media URL cannot inherit a grant automatically', () => {

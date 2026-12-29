@@ -69,7 +69,7 @@
       origin: thread.origin,
       returnTo: thread.path,
       mediaPath: media.path,
-      openBy: Math.min(now + openingWindowMs, deadline ?? Infinity),
+      openBy: now + openingWindowMs,
       deadline,
       opened: false,
     });
@@ -78,16 +78,21 @@
   // Reconcile only while the caller has current, shared DM authorization.
   // Retain the grant in that tab's isolated memory. Never infer an overlay's
   // identity from its containing DM URL or transfer the grant to a new tab.
-  function reconcileMediaGrant(grant, route, now) {
+  function reconcileMediaGrant(grant, route, now, deadline = grant?.deadline ?? null) {
     const dmRoute = isDmRoute(route);
     if (!grant || !Number.isFinite(now) ||
         (grant.deadline !== null && now >= grant.deadline) ||
+        (deadline !== null && (!Number.isFinite(deadline) || now >= deadline)) ||
         (!grant.opened && now >= grant.openBy)) {
       return { allowed: dmRoute, grant: null, returnTo: null };
     }
     if (route?.origin !== grant.origin) {
       return { allowed: dmRoute, grant: null, returnTo: null };
     }
+
+    // A parent DM session may extend or drop its deadline while continuously
+    // authorized. Accept the new deadline only before the old one expires.
+    if (grant.deadline !== deadline) grant = Object.freeze({ ...grant, deadline });
     if (dmRoute) {
       const pendingOnOrigin = !grant.opened && route.path === grant.returnTo;
       return { allowed: true, grant: pendingOnOrigin ? grant : null, returnTo: null };

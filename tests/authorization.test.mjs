@@ -19,13 +19,14 @@ function event() {
   };
 }
 
-function harness({ start = 100_000, storage = {} } = {}) {
+function harness({ start = 100_000, storage = {}, failedReads = 0 } = {}) {
   let now = start;
   let timerId = 0;
   const sent = [];
   const timers = new Map();
   const alarms = new Map();
   const writes = [];
+  const diagnostics = [];
   let failedWrites = 0;
   const browser = {
     runtime: { id: 'test-extension', onMessage: event() },
@@ -38,6 +39,10 @@ function harness({ start = 100_000, storage = {} } = {}) {
       onChanged: event(),
       local: {
         async get(keys) {
+          if (failedReads > 0) {
+            failedReads--;
+            throw new Error('simulated storage read failure');
+          }
           return structuredClone(Object.fromEntries(keys.filter(key => key in storage).map(key => [key, storage[key]])));
         },
         async set(values) {
@@ -60,8 +65,9 @@ function harness({ start = 100_000, storage = {} } = {}) {
     webNavigation: { onCommitted: event(), onHistoryStateUpdated: event() },
   };
   const context = vm.createContext({
-    browser, URL, crypto: webcrypto, console,
+    browser, URL, crypto: webcrypto, console: { info: (...args) => diagnostics.push(structuredClone(args)) },
     Date: class extends Date { static now() { return now; } },
+    performance: { timeOrigin: start, now: () => now - start + 0.25 },
     setTimeout(callback, delay) {
       timers.set(++timerId, { callback, when: now + delay });
       return timerId;
@@ -71,8 +77,9 @@ function harness({ start = 100_000, storage = {} } = {}) {
   for (const { path, source } of scripts) vm.runInContext(source, context, { filename: path });
 
   function sender(tabId = 1, documentId = `native-${tabId}`, overrides = {}) {
-    return { id: browser.runtime.id, frameId: 0, tab: { id: tabId, active: true, windowId: 1 },
-      documentId, url: 'https://www.instagram.com/direct/inbox/', ...overrides };
+    return { ...overrides, id: overrides.id ?? browser.runtime.id, frameId: overrides.frameId ?? 0,
+      tab: { id: tabId, active: true, windowId: 1, cookieStoreId: 'firefox-default', incognito: false, ...(overrides.tab ?? {}) },
+      documentId, url: overrides.url ?? 'https://www.instagram.com/direct/inbox/' };
   }
 
   function request(type, fields = {}, { tabId = 1, documentId = `local-${tabId}`,
@@ -117,15 +124,27 @@ function harness({ start = 100_000, storage = {} } = {}) {
     await flush();
   }
 
-  return { browser, sent, writes, storage, alarms, request, hello, status, advance, flush,
+  return { browser, sent, writes, storage, alarms, request, hello, status, advance, flush, diagnostics,
     failWrites(count = 1) { failedWrites = count; } };
 }
+
+test('opt-in decision diagnostics use the reliable observation time and a high-resolution clock', async () => {
+  const disabled = harness();
+  await disabled.hello('positive');
+  assert.deepEqual(disabled.diagnostics, []);
+
+  const enabled = harness({ storage: { settings: { diagnostics: true } } });
+  await enabled.request('hello', { kind: 'positive', count: 1, source: 'badge', reliableAt: 99_997 });
+  assert.deepEqual(enabled.diagnostics, [[
+    'AntiScroll unread', 'positive', 'badge', { mode: 'DM_UNREAD', decisionMs: 3.25 },
+  ]]);
+});
 
 test('initial checking, bounded temporary DM access and expiry are shared across tabs', async () => {
   const h = harness({ storage: { settings: { graceSeconds: 5 } } });
   assert.equal((await h.hello()).snapshot.mode, 'CHECKING');
   assert.equal((await h.hello('unknown', 1, { tabId: 2 })).snapshot.mode, 'CHECKING');
-  assert.equal(h.alarms.get('antiscroll:deadline'), 103_000);
+  assert.equal(h.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 103_000);
   await h.advance(103_000, { fireAlarm: true });
   const temporary = await h.status();
   assert.equal(temporary.mode, 'TEMP_DM');
@@ -142,6 +161,113 @@ test('initial checking, bounded temporary DM access and expiry are shared across
   assert.equal((await h.status({ tabId: 2 })).mode, 'BLOCKED');
   assert.equal((await h.hello('unknown', 2, reload)).snapshot.mode, 'BLOCKED');
   assert.equal((await h.hello('unknown', 1, { tabId: 3 })).snapshot.mode, 'BLOCKED');
+});
+
+test('cookie stores isolate unread, grace, full access and deadlines while same-store tabs share state', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5, waitSeconds: 1, browseSeconds: 5 } } });
+  assert.equal((await h.hello('positive')).snapshot.mode, 'DM_UNREAD');
+  const other = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
+  assert.equal((await h.hello('zero', 1, other)).snapshot.mode, 'BLOCKED');
+  assert.equal((await h.status()).mode, 'DM_UNREAD');
+  assert.equal((await h.status(other)).mode, 'BLOCKED');
+  const challenge = await h.request('challenge-start', {}, other);
+  assert.ok(challenge?.id);
+  await h.advance(101_000);
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }, other), true);
+  assert.equal((await h.status(other)).mode, 'FULL');
+  assert.equal((await h.status()).mode, 'DM_UNREAD');
+  assert.equal((await h.hello('unknown', 1, { tabId: 3 })).snapshot.mode, 'DM_UNREAD');
+});
+
+test('opening further cookie stores preserves both expired fallback and active full access across restart', async () => {
+  const storage = { settings: { graceSeconds: 1, waitSeconds: 1, browseSeconds: 10 } };
+  const first = harness({ storage });
+  await first.hello('unknown');
+  await first.advance(104_000, { fireAlarm: true });
+  assert.equal((await first.status()).mode, 'BLOCKED');
+
+  const fullTab = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
+  await first.hello('zero', 1, fullTab);
+  const challenge = await first.request('challenge-start', {}, fullTab);
+  await first.advance(105_000);
+  assert.equal(await first.request('challenge-submit', { id: challenge.id, input: challenge.prompt }, fullTab), true);
+  const full = await first.status(fullTab);
+
+  await first.advance(106_000);
+  for (let tabId = 3; tabId <= 34; tabId++) {
+    const other = { tabId, senderOverrides: { tab: { cookieStoreId: `firefox-container-${tabId}` } } };
+    await first.hello('unknown', 1, other);
+  }
+
+  const restarted = harness({ start: 107_000, storage });
+  assert.equal((await restarted.hello('unknown')).snapshot.mode, 'BLOCKED');
+  const restored = (await restarted.hello('unknown', 1, fullTab)).snapshot;
+  assert.equal(restored.mode, 'FULL');
+  assert.equal(restored.deadline, full.deadline);
+});
+
+test('private and missing-metadata contexts are isolated and never persisted', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  await h.hello('unknown');
+  const privateTab = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-private', incognito: true } } };
+  assert.equal((await h.hello('positive', 1, privateTab)).snapshot.mode, 'DM_UNREAD');
+  assert.equal((await h.status()).mode, 'CHECKING');
+  const unknownStore = { tabId: 3, senderOverrides: { tab: { cookieStoreId: undefined } } };
+  assert.equal((await h.hello('zero', 1, unknownStore)).snapshot.mode, 'BLOCKED');
+  assert.equal((await h.status(unknownStore)).mode, 'BLOCKED');
+  assert.equal((await h.hello('unknown', 1, { tabId: 4, senderOverrides: { tab: { cookieStoreId: undefined } } })).snapshot.mode, 'CHECKING');
+  assert.equal(Object.keys(h.storage.authorizationContexts ?? {}).some(key => key.startsWith('private:') || key.startsWith('unknown-tab:')), false);
+});
+
+test('closing the last private tab after pagehide releases its ephemeral FULL session', async () => {
+  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5 } } });
+  const privateDocument = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-private', incognito: true } } };
+  assert.equal((await h.hello('zero', 1, privateDocument)).snapshot.mode, 'BLOCKED');
+  const challenge = await h.request('challenge-start', {}, privateDocument);
+  await h.advance(101_000);
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }, privateDocument), true);
+  assert.equal((await h.status(privateDocument)).mode, 'FULL');
+  await h.request('pagehide', { sequence: 1 }, privateDocument);
+  h.browser.tabs.onRemoved.fire(2);
+  await h.flush();
+  const nextPrivateTab = { tabId: 3, senderOverrides: { tab: { cookieStoreId: 'firefox-private', incognito: true } } };
+  assert.equal((await h.hello('unknown', 1, nextPrivateTab)).snapshot.mode, 'CHECKING');
+});
+
+test('a tab switching from missing to available cookie-store metadata releases its former ephemeral grant', async () => {
+  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5 } } });
+  const missingMetadata = { senderOverrides: { tab: { cookieStoreId: undefined } } };
+  await h.hello('zero', 1, missingMetadata);
+  const challenge = await h.request('challenge-start', {}, missingMetadata);
+  await h.advance(101_000);
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }, missingMetadata), true);
+
+  assert.equal((await h.hello('unknown', 2)).snapshot.mode, 'CHECKING');
+  assert.equal((await h.hello('unknown', 3, missingMetadata)).snapshot.mode, 'CHECKING');
+});
+
+test('legacy unscoped authorization is revoked instead of assigned to the default container', async () => {
+  const h = harness({ storage: { authorization: {
+    version: 1, unread: 'positive', dmMode: 'DM_UNREAD', checkingDeadline: null, dmDeadline: null,
+    fullDeadline: 200_000, updatedAt: 99_000,
+  } } });
+  assert.equal((await h.hello('unknown')).snapshot.mode, 'BLOCKED');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmMode, 'BLOCKED');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].fullDeadline, null);
+});
+
+test('a failed full grant in one store cannot be revived by a successful write in another', async () => {
+  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5 } } });
+  const other = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
+  await h.hello('zero', 1, other);
+  const challenge = await h.request('challenge-start', {}, other);
+  await h.advance(101_000);
+  h.failWrites();
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }, other), false);
+  assert.equal((await h.status(other)).mode, 'BLOCKED');
+  assert.equal((await h.hello('positive')).snapshot.mode, 'DM_UNREAD');
+  assert.notEqual(h.storage.authorizationContexts['regular:firefox-container-2']?.fullDeadline, 106_000);
+  assert.equal((await h.status(other)).mode, 'BLOCKED');
 });
 
 test('reliable observations start grace once and unknown readings in other tabs do not erase a positive', async () => {
@@ -246,11 +372,11 @@ test('a restored positive must persist its checking deadline so another backgrou
   const storage = { settings: { graceSeconds: 5 } };
   const first = harness({ storage });
   await first.hello('positive');
-  assert.equal(storage.authorization.dmMode, 'DM_UNREAD');
+  assert.equal(storage.authorizationContexts['regular:firefox-default'].dmMode, 'DM_UNREAD');
   const second = harness({ storage, start: 101_000 });
   await second.flush();
-  assert.equal(storage.authorization.dmMode, 'CHECKING');
-  assert.equal(storage.authorization.checkingDeadline, 104_000);
+  assert.equal(storage.authorizationContexts['regular:firefox-default'].dmMode, 'CHECKING');
+  assert.equal(storage.authorizationContexts['regular:firefox-default'].checkingDeadline, 104_000);
   const third = harness({ storage, start: 103_000 });
   assert.equal((await third.hello()).snapshot.mode, 'CHECKING');
   await third.advance(104_000, { fireAlarm: true });
@@ -268,6 +394,172 @@ test('a delayed older reliable report from another tab cannot revive unread acce
   assert.equal((await h.status()).mode, 'DM_GRACE');
 });
 
+test('native-only positive evidence has one short lease and delayed expiry anchors shared fallback', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  await h.hello();
+  const native = await h.request('hello', {
+    kind: 'positive', source: 'graphql', count: 1, sequence: 2,
+    reliableAt: 100_000, nativeLeaseUntil: 102_900,
+  });
+  assert.equal(native.snapshot.mode, 'DM_UNREAD');
+  assert.equal(native.snapshot.nativeLeaseUntil, 102_900);
+  assert.equal(h.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 102_900);
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmMode, 'CHECKING');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].checkingDeadline, 102_900);
+
+  await h.advance(101_000);
+  assert.equal((await h.hello('positive', 3, {}, 'graphql')).snapshot.mode, 'DM_UNREAD');
+  const other = await h.hello('positive', 1, { tabId: 2 }, 'graphql');
+  assert.equal(other.snapshot.mode, 'DM_UNREAD');
+  assert.equal(other.snapshot.nativeLeaseUntil, 102_900);
+  assert.equal(h.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 102_900, 'additional startup responses cannot extend the lease');
+  await h.advance(104_000, { fireAlarm: true });
+  const fallback = await h.status();
+  assert.equal(fallback.mode, 'TEMP_DM');
+  assert.equal(fallback.nativeLeaseUntil, undefined);
+  assert.equal(fallback.deadline, 107_900);
+  assert.deepEqual(await h.status({ tabId: 2 }), fallback);
+  assert.ok(h.sent.some(({ tabId, message }) => tabId === 2 && message.snapshot?.mode === 'TEMP_DM'));
+  await h.advance(107_900, { fireTimer: true });
+  assert.equal((await h.status()).mode, 'BLOCKED');
+  assert.equal((await h.hello('positive', 4, {}, 'graphql')).snapshot.mode, 'BLOCKED', 'same observation is not fresh evidence');
+});
+
+test('native evidence deadline does not shorten or replace an explicit FULL grant', async () => {
+  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5, graceSeconds: 5 } } });
+  const native = await h.hello('positive', 1, {}, 'graphql');
+  assert.equal(native.snapshot.nativeLeaseUntil, 103_000);
+  const challenge = await h.request('challenge-start');
+  await h.advance(101_000);
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), true);
+  const full = await h.status();
+  assert.equal(full.mode, 'FULL');
+  assert.equal(full.deadline, 106_000);
+  assert.equal(full.nativeLeaseUntil, undefined);
+  await h.advance(103_000, { fireAlarm: true });
+  const afterLease = await h.status();
+  assert.equal(afterLease.mode, 'FULL');
+  assert.equal(afterLease.deadline, 106_000);
+  assert.equal(afterLease.dmMode, 'TEMP_DM');
+});
+
+test('native-only lease does not restart its boundary after a background restart', async () => {
+  const storage = { settings: { graceSeconds: 5 } };
+  const first = harness({ storage });
+  assert.equal((await first.hello('positive', 1, {}, 'graphql')).snapshot.mode, 'DM_UNREAD');
+  const second = harness({ storage, start: 101_000 });
+  assert.equal((await second.hello()).snapshot.mode, 'CHECKING');
+  assert.equal(second.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 103_000);
+  await second.advance(104_000, { fireAlarm: true });
+  const fallback = await second.status();
+  assert.equal(fallback.mode, 'TEMP_DM');
+  assert.equal(fallback.deadline, 108_000);
+  const third = harness({ storage, start: 109_000 });
+  assert.equal((await third.hello()).snapshot.mode, 'BLOCKED');
+});
+
+test('a later per-document startup lease cannot extend an earlier shared boundary after restart', async () => {
+  const storage = { settings: { graceSeconds: 5 } };
+  const first = harness({ storage });
+  await first.hello('positive', 1, {}, 'graphql');
+  await first.advance(101_000);
+  await first.hello('positive', 1, { tabId: 2 }, 'graphql');
+  const second = harness({ storage, start: 102_000 });
+  const replayed = await second.request('hello', {
+    kind: 'positive', source: 'graphql', count: 1, reliableAt: 101_000, nativeLeaseUntil: 104_000,
+  }, { tabId: 2 });
+  assert.equal(replayed.snapshot.mode, 'DM_UNREAD');
+  assert.equal(second.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 103_000);
+  assert.equal(storage.authorizationContexts['regular:firefox-default'].checkingDeadline, 103_000);
+  await second.advance(103_100, { fireAlarm: true });
+  const delayed = await second.request('hello', {
+    kind: 'positive', source: 'graphql', count: 1, reliableAt: 102_000, nativeLeaseUntil: 105_000,
+  }, { tabId: 3 });
+  assert.equal(delayed.snapshot.mode, 'TEMP_DM');
+  assert.equal(delayed.snapshot.deadline, 108_000);
+
+  // Fresh reliable native evidence after the old boundary can establish a
+  // distinct short lease even if the earlier observation was uncorroborated.
+  await second.advance(103_200);
+  assert.equal((await second.hello('positive', 1, { tabId: 4 }, 'graphql')).snapshot.mode, 'DM_UNREAD');
+  assert.equal(second.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 106_200);
+});
+
+test('a background restart retains reliable ordering but ignores timing metadata after wall-clock rollback', async () => {
+  const storage = { settings: { graceSeconds: 5 } };
+  const first = harness({ storage });
+  await first.hello('positive');
+  await first.advance(100_010);
+  await first.hello('zero', 2);
+  assert.equal(storage.authorizationContexts['regular:firefox-default'].reliableObservationAt, 100_010);
+  const second = harness({ storage, start: 100_020 });
+  const delayed = await second.request('hello', {
+    kind: 'positive', source: 'badge', count: 1, reliableAt: 100_005,
+  }, { tabId: 2 });
+  assert.equal(delayed.snapshot.mode, 'DM_GRACE');
+  assert.equal(delayed.snapshot.deadline, 105_010);
+
+  const rolledBack = harness({ storage, start: 99_000 });
+  assert.equal((await rolledBack.hello()).snapshot.mode, 'BLOCKED');
+  await rolledBack.advance(99_010);
+  assert.equal((await rolledBack.hello('positive', 2)).snapshot.mode, 'DM_UNREAD');
+});
+
+test('a delayed startup positive is ignored past its absolute lease boundary', async () => {
+  const h = harness({ start: 104_000 });
+  const delayed = await h.request('hello', { kind: 'positive', source: 'graphql', count: 1,
+    reliableAt: 100_000, nativeLeaseUntil: 103_000 });
+  assert.equal(delayed.snapshot.mode, 'CHECKING');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmMode, 'CHECKING');
+});
+
+test('a DOM badge corroboration clears a native lease and establishes newer reliable ordering', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  await h.hello('positive', 1, {}, 'graphql');
+  await h.advance(100_500);
+  assert.equal((await h.hello('positive', 2)).snapshot.mode, 'DM_UNREAD');
+  assert.equal((await h.status()).nativeLeaseUntil, undefined);
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmMode, 'DM_UNREAD');
+  assert.equal(h.alarms.has('antiscroll:deadline'), false);
+
+  await h.advance(100_600);
+  assert.equal((await h.request('hello', {
+    kind: 'zero', source: 'badge', count: 0, reliableAt: 100_100,
+  }, { tabId: 2 })).snapshot.mode, 'DM_UNREAD');
+  assert.equal((await h.hello('positive', 1, { tabId: 3 }, 'graphql')).snapshot.mode, 'DM_UNREAD');
+  assert.equal(h.alarms.has('antiscroll:deadline'), false, 'another startup query cannot replace established DOM evidence');
+  await h.advance(104_000, { fireTimer: true });
+  assert.equal((await h.status()).mode, 'DM_UNREAD');
+  const grace = await h.hello('zero', 3);
+  assert.equal(grace.snapshot.mode, 'DM_GRACE');
+  assert.equal(grace.snapshot.deadline, 109_000);
+});
+
+test('a changed positive badge count can reassert unread but title-only updates cannot', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  await h.request('hello', { kind: 'positive', source: 'badge', count: 1, reliableAt: 100_000 });
+  await h.advance(100_010);
+  await h.request('hello', { kind: 'zero', source: 'badge', count: 0, reliableAt: 100_010 }, { tabId: 2 });
+  assert.equal((await h.status()).mode, 'DM_GRACE');
+  await h.advance(100_020);
+  const unchanged = await h.request('hello', { kind: 'positive', source: 'badge', count: 1,
+    sequence: 2, reliableAt: 100_020 });
+  assert.equal(unchanged.snapshot.mode, 'DM_GRACE');
+  assert.equal(unchanged.snapshot.deadline, 105_010);
+
+  await h.advance(100_030);
+  const changed = await h.request('hello', { kind: 'positive', source: 'badge', count: 2,
+    sequence: 3, reliableAt: 100_030 });
+  assert.equal(changed.snapshot.mode, 'DM_UNREAD');
+  await h.advance(100_040);
+  const newerZero = await h.request('hello', { kind: 'zero', source: 'badge', count: 0,
+    sequence: 4, reliableAt: 100_040 });
+  assert.equal(newerZero.snapshot.mode, 'DM_GRACE');
+  assert.equal(newerZero.snapshot.deadline, 105_040);
+  assert.equal(await h.request('hello', { kind: 'positive', source: 'badge', count: -1,
+    sequence: 5, reliableAt: 100_040 }), null);
+});
+
 test('a delayed old hello or pagehide cannot re-register or retire a newer cached document episode', async () => {
   const h = harness();
   assert.equal((await h.hello('positive', 1)).snapshot.mode, 'DM_UNREAD');
@@ -277,6 +569,28 @@ test('a delayed old hello or pagehide cannot re-register or retire a newer cache
   await h.request('pagehide', { sequence: 1 });
   assert.equal((await h.status()).mode, 'TEMP_DM');
   assert.equal(await h.request('challenge-start', { sequence: 1 }), null);
+});
+
+test('retired sequence history survives multiple document replacements without native IDs', async () => {
+  const h = harness();
+  const first = { documentId: 'first', senderOverrides: { documentId: undefined } };
+  const second = { documentId: 'second', senderOverrides: { documentId: undefined } };
+  const current = { documentId: 'current', senderOverrides: { documentId: undefined } };
+  await h.hello('positive', 7, first);
+  await h.request('pagehide', { sequence: 7 }, first);
+  await h.hello('unknown', 1, second);
+  await h.request('pagehide', { sequence: 1 }, second);
+  await h.hello('unknown', 1, current);
+
+  assert.equal(await h.hello('positive', 7, first), null);
+  assert.equal((await h.status(current)).mode, 'TEMP_DM');
+
+  // The same local document genuinely restored from BFCache can register a
+  // newer episode, but delayed messages from its retired episode still fail.
+  await h.request('pagehide', { sequence: 1 }, current);
+  assert.equal((await h.hello('unknown', 8, first)).snapshot.mode, 'TEMP_DM');
+  assert.equal(await h.hello('positive', 7, first), null);
+  assert.equal((await h.status(first)).mode, 'TEMP_DM');
 });
 
 test('registered source leaving Instagram is invalidated even when off-origin URL is hidden', async () => {
@@ -296,12 +610,32 @@ test('a failed storage write covers active tabs and retries the same absolute de
   h.failWrites();
   const failed = await h.hello('zero', 2);
   assert.equal(failed.snapshot.mode, 'BLOCKED');
-  assert.equal(h.storage.authorization.dmMode, 'DM_UNREAD');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmMode, 'DM_UNREAD');
   await h.advance(101_100, { fireTimer: true });
   const recovered = await h.status();
   assert.equal(recovered.mode, 'DM_GRACE');
   assert.equal(recovered.deadline, 105_100);
-  assert.equal(h.storage.authorization.dmDeadline, recovered.deadline);
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmDeadline, recovered.deadline);
+});
+
+test('a failed startup read cannot overwrite unread authorization records before recovery', async () => {
+  const storage = { settings: { graceSeconds: 5 }, authorizationContexts: {
+    'regular:firefox-container-2': {
+      version: 1, unread: 'zero', dmMode: 'BLOCKED', checkingDeadline: null,
+      dmDeadline: null, fullDeadline: 105_000, updatedAt: 99_000,
+    },
+  } };
+  const before = structuredClone(storage);
+  const h = harness({ storage, failedReads: 2 });
+  assert.equal(await h.hello(), null);
+  assert.deepEqual(h.writes, []);
+  assert.deepEqual(storage, before);
+
+  assert.equal((await h.hello()).snapshot.mode, 'CHECKING');
+  const other = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
+  assert.equal((await h.hello('unknown', 1, other)).snapshot.deadline, 105_000);
+  await h.advance(103_000, { fireAlarm: true });
+  assert.equal((await h.status()).deadline, 108_000, 'the original settings also survived the failed read');
 });
 
 test('a failed explicit FULL persistence does not grant browsing later on storage retry', async () => {
@@ -313,5 +647,5 @@ test('a failed explicit FULL persistence does not grant browsing later on storag
   assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), false);
   await h.advance(102_000, { fireTimer: true });
   assert.equal((await h.status()).mode, 'BLOCKED');
-  assert.equal(h.storage.authorization.fullDeadline, null);
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].fullDeadline, null);
 });

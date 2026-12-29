@@ -1,37 +1,39 @@
 (() => {
   "use strict";
 
-  const alarmName = "antiscroll:deadline";
+  const alarmPrefix = "antiscroll:deadline:";
   const instagram = { url: [{ schemes: ["https"], hostEquals: "www.instagram.com" },
     { schemes: ["https"], hostEquals: "instagram.com" }] };
   const authority = AntiScrollState;
   const documents = new Map();
   const committed = new Map();
   const retired = new Map();
+  const retiredLimit = 64;
   const activeTabs = new Map();
   const challenges = new Map();
+  const contexts = new Map();
+  const ephemeralTabs = new Map();
   const instance = crypto.randomUUID();
-  let revision = 0;
-  let state = null;
-  let settings = AntiScrollSettings.defaults;
-  let currentSnapshot = null;
-  let sourceTab = null;
-  let latestReliableAt = -Infinity;
-  let nativeLeaseDeadline = null;
   const nativeLeaseMs = 3000;
-  let lastSaved = null;
-  let storageHealthy = true;
-  let deadlineTimer;
-  let retryTimer;
+  let settings = AntiScrollSettings.defaults;
+  let storageReadable = true;
   let queue = Promise.resolve();
 
   function isInstagram(value) {
     try {
       const url = new URL(value);
       return url.protocol === "https:" && ["www.instagram.com", "instagram.com"].includes(url.hostname);
-    } catch {
-      return false;
+    } catch { return false; }
+  }
+
+  function contextKey(tab) {
+    // Firefox exposes cookieStoreId on the trusted MessageSender tab object.
+    // Private sessions are deliberately memory-only. Missing metadata is
+    // isolated per tab rather than guessed to be the default cookie store.
+    if (typeof tab.cookieStoreId === "string" && tab.cookieStoreId.length > 0 && tab.cookieStoreId.length <= 128) {
+      return { key: `${tab.incognito === true ? "private" : "regular"}:${tab.cookieStoreId}`, persistent: tab.incognito !== true };
     }
+    return { key: `unknown-tab:${tab.id}`, persistent: false };
   }
 
   function send(tabId, document, message) {
@@ -45,89 +47,194 @@
     return task;
   }
 
-  const loaded = browser.storage.local.get(["settings", "authorization"]).then(stored => {
-    settings = AntiScrollSettings.normalize(stored.settings);
-    lastSaved = JSON.stringify(stored.authorization ?? null);
-    if (stored.authorization !== undefined && stored.authorization !== null) {
-      state = authority.restore(stored.authorization, Date.now(), settings);
-    }
-  }).catch(() => {
-    // No grant can be restored without reading the durable state.
-    storageHealthy = false;
-    state = authority.restore({}, Date.now(), settings);
-  });
+  function alarmName(ctx) { return `${alarmPrefix}${encodeURIComponent(ctx.key)}`; }
 
-  function updateAlarm(now) {
-    clearTimeout(deadlineTimer);
-    const deadlines = [state && authority.nextDeadline(state, now), nativeLeaseDeadline].filter(Number.isFinite);
+  function createContext(key, persistent, saved) {
+    const now = Date.now();
+    let state;
+    let latestReliableAt = -Infinity;
+    let nativeLeaseBoundary = null;
+    if (saved) {
+      state = authority.restore(saved, now, settings);
+      if (saved.version === state.version && Number.isSafeInteger(saved.updatedAt) && saved.updatedAt >= 0 && saved.updatedAt <= now) {
+        if (Number.isFinite(saved.reliableObservationAt) && saved.reliableObservationAt >= 0 && saved.reliableObservationAt <= now) {
+          latestReliableAt = saved.reliableObservationAt;
+        }
+        if (Number.isSafeInteger(saved.nativeLeaseBoundary) && saved.nativeLeaseBoundary >= 0 &&
+            saved.nativeLeaseBoundary <= saved.updatedAt + nativeLeaseMs) nativeLeaseBoundary = saved.nativeLeaseBoundary;
+      }
+    } else state = authority.create(now);
+    return { key, persistent, state, sourceTab: null, latestReliableAt, nativeLeaseDeadline: null,
+      nativeLeaseBoundary, revision: 0, currentSnapshot: null, lastSaved: null, deadlineTimer: null, retryTimer: null,
+      storageHealthy: storageReadable };
+  }
+
+  function contextFor(tab) {
+    const spec = contextKey(tab);
+    let ctx = contexts.get(spec.key);
+    if (!ctx) {
+      ctx = createContext(spec.key, spec.persistent, spec.persistent ? loadedContexts[spec.key] : null);
+      contexts.set(spec.key, ctx);
+    }
+    return ctx;
+  }
+
+  function releaseEphemeralContext(key) {
+    const ctx = contexts.get(key);
+    if (!ctx || ctx.persistent || [...ephemeralTabs.values()].includes(key) ||
+        [...documents.values()].some(document => document.partitionKey === key)) return;
+    clearTimeout(ctx.deadlineTimer);
+    clearTimeout(ctx.retryTimer);
+    browser.alarms.clear(alarmName(ctx)).catch(() => {});
+    contexts.delete(key);
+  }
+
+  function trackEphemeralTab(tabId, ctx) {
+    const previous = ephemeralTabs.get(tabId);
+    if (ctx.persistent) ephemeralTabs.delete(tabId);
+    else ephemeralTabs.set(tabId, ctx.key);
+    if (previous && previous !== ctx.key) releaseEphemeralContext(previous);
+  }
+
+  function releaseEphemeralTab(tabId) {
+    const key = ephemeralTabs.get(tabId);
+    if (!key) return;
+    ephemeralTabs.delete(tabId);
+    releaseEphemeralContext(key);
+  }
+
+  let loadedContexts = {};
+  function loadStorage() {
+    return browser.storage.local.get(["settings", "authorization", "authorizationContexts"]).then(stored => {
+      storageReadable = true;
+      settings = AntiScrollSettings.normalize(stored.settings);
+      loadedContexts = stored.authorizationContexts && typeof stored.authorizationContexts === "object"
+        ? stored.authorizationContexts : {};
+      loadedContexts = Object.fromEntries(Object.entries(loadedContexts)
+        .filter(([key, value]) => key.startsWith("regular:") && key.length > 8 && key.length <= 136 &&
+          value && typeof value === "object"));
+      // Old authorization had no cookie-store identity. Revoke it rather than
+      // attributing a possibly cross-container grant to the default store.
+      if (stored.authorization && !loadedContexts["regular:firefox-default"]) {
+        const legacy = createContext("regular:firefox-default", true);
+        legacy.state = authority.transition(legacy.state, { type: "observation", kind: "zero" }, Date.now(), settings);
+        loadedContexts[legacy.key] = legacy.state;
+      }
+      for (const [key, saved] of Object.entries(loadedContexts)) {
+        const ctx = createContext(key, true, saved);
+        contexts.set(key, ctx);
+        updateAlarm(ctx, Date.now());
+      }
+    }).catch(() => { storageReadable = false; });
+  }
+  const loaded = loadStorage();
+
+  async function ensureContext(ctx) {
+    await loaded;
+    if (ctx.state === null) ctx.state = authority.create(Date.now());
+  }
+
+  function snapshotMessage(ctx) {
+    return { type: "antiscroll:access", instance, revision: ctx.revision, snapshot: ctx.currentSnapshot };
+  }
+
+  function expireNativeLease(ctx, now) {
+    if (ctx.nativeLeaseDeadline === null || now < ctx.nativeLeaseDeadline) return;
+    ctx.state = authority.transition(ctx.state, { type: "observation", kind: "unknown" }, ctx.nativeLeaseDeadline, settings);
+    ctx.nativeLeaseDeadline = null;
+    ctx.sourceTab = null;
+  }
+
+  function persistedState(ctx) {
+    const durable = { ...ctx.state };
+    if (ctx.nativeLeaseDeadline !== null && ctx.state.dmMode === "DM_UNREAD") {
+      durable.unread = "unknown";
+      durable.dmMode = "CHECKING";
+      durable.checkingDeadline = ctx.nativeLeaseDeadline;
+      durable.dmDeadline = null;
+    }
+    if (Number.isFinite(ctx.latestReliableAt)) durable.reliableObservationAt = ctx.latestReliableAt;
+    if (ctx.nativeLeaseBoundary !== null) durable.nativeLeaseBoundary = ctx.nativeLeaseBoundary;
+    return durable;
+  }
+
+  async function saveContexts(ctx, durable) {
+    if (!ctx.persistent) return;
+    // Retain every regular cookie store's deadline and exhausted fallback.
+    // Evicting a record would silently restart access on the next launch.
+    const staged = { ...loadedContexts, [ctx.key]: durable };
+    await browser.storage.local.set({ authorizationContexts: staged });
+    loadedContexts = staged;
+  }
+
+  function updateAlarm(ctx, now) {
+    clearTimeout(ctx.deadlineTimer);
+    const deadlines = [authority.nextDeadline(ctx.state, now), ctx.nativeLeaseDeadline].filter(Number.isFinite);
+    const name = alarmName(ctx);
     if (!deadlines.length) {
-      browser.alarms.clear(alarmName).catch(() => {});
+      browser.alarms.clear(name).catch(() => {});
       return;
     }
     const deadline = Math.min(...deadlines);
-    // The alarm wakes the background after suspension. The timer also gives
-    // prompt foreground enforcement while this background page is running.
-    browser.alarms.create(alarmName, { when: deadline });
-    deadlineTimer = setTimeout(tick, Math.max(0, deadline - now));
+    browser.alarms.create(name, { when: deadline });
+    ctx.deadlineTimer = setTimeout(() => tick(ctx.key), Math.max(0, deadline - now));
   }
 
-  function snapshotMessage() {
-    return { type: "antiscroll:access", instance, revision, snapshot: currentSnapshot };
-  }
-
-  function expireNativeLease(now) {
-    if (nativeLeaseDeadline === null || now < nativeLeaseDeadline) return;
-    // A passive startup result may indicate unread before the DOM initializes,
-    // but must not retain indefinite access when the badge never corroborates.
-    // Anchor the fallback to the actual expiry even if the browser slept.
-    state = authority.transition(state, { type: "observation", kind: "unknown" }, nativeLeaseDeadline, settings);
-    nativeLeaseDeadline = null;
-    sourceTab = null;
-  }
-
-  async function transition(event, observation) {
-    await loaded;
+  async function transition(ctx, event, observation) {
+    await ensureContext(ctx);
     const now = Date.now();
-    expireNativeLease(now);
-    const previous = state ?? authority.create(now);
-    state = authority.transition(previous, event, now, settings);
-    clearTimeout(retryTimer);
-    const serialized = JSON.stringify(state);
-    if (serialized !== lastSaved || !storageHealthy) {
+    if (now < ctx.state.updatedAt) {
+      ctx.sourceTab = null;
+      ctx.latestReliableAt = -Infinity;
+      ctx.nativeLeaseDeadline = null;
+      ctx.nativeLeaseBoundary = null;
+    }
+    expireNativeLease(ctx, now);
+    const previous = ctx.state;
+    ctx.state = authority.transition(previous, event, now, settings);
+    clearTimeout(ctx.retryTimer);
+    const durable = persistedState(ctx);
+    const serialized = JSON.stringify(durable);
+    if (!ctx.persistent) {
+      ctx.lastSaved = serialized;
+    } else if (serialized !== ctx.lastSaved || !ctx.storageHealthy) {
       try {
-        await browser.storage.local.set({ authorization: state });
-        lastSaved = serialized;
-        storageHealthy = true;
+        await saveContexts(ctx, durable);
+        ctx.lastSaved = serialized;
+        ctx.storageHealthy = true;
       } catch {
-        storageHealthy = false;
-        // Persisted state is unknown after a failed write. In particular, a
-        // failed explicit challenge submission must not grant FULL on retry.
-        lastSaved = null;
-        if (event.type === "start-full") state = previous;
+        ctx.storageHealthy = false;
+        ctx.lastSaved = null;
+        if (event.type === "start-full") ctx.state = previous;
         for (const tabId of challenges.keys()) invalidateChallenge(tabId);
-        if (documents.size) retryTimer = setTimeout(tick, 1000);
+        if ([...documents.values()].some(document => document.partitionKey === ctx.key)) {
+          ctx.retryTimer = setTimeout(() => tick(ctx.key), 1000);
+        }
       }
     }
     const afterWrite = Date.now();
-    const next = authority.snapshot(storageHealthy ? state : authority.restore({}, afterWrite, settings), afterWrite);
-    const changed = JSON.stringify(next) !== JSON.stringify(currentSnapshot);
-    if (changed) {
-      currentSnapshot = next;
-      revision += 1;
-      for (const [tabId, document] of documents) send(tabId, document, snapshotMessage());
+    if (ctx.nativeLeaseDeadline !== null && afterWrite >= ctx.nativeLeaseDeadline) return transition(ctx, { type: "tick" });
+    const snapshot = authority.snapshot(ctx.storageHealthy ? ctx.state : authority.restore({}, afterWrite, settings), afterWrite);
+    const next = snapshot.mode === "DM_UNREAD" && ctx.nativeLeaseDeadline !== null
+      ? { ...snapshot, nativeLeaseUntil: ctx.nativeLeaseDeadline } : snapshot;
+    if (JSON.stringify(next) !== JSON.stringify(ctx.currentSnapshot)) {
+      ctx.currentSnapshot = next;
+      ctx.revision += 1;
+      for (const [tabId, document] of documents) if (document.partitionKey === ctx.key) {
+        send(tabId, document, snapshotMessage(ctx));
+      }
     }
-    updateAlarm(afterWrite);
-    if (settings.diagnostics && observation) {
-      console.info("AntiScroll unread", observation.kind, observation.source,
-        { mode: next.mode, decisionMs: Math.max(0, Date.now() - observation.reliableAt) });
-    }
-    return snapshotMessage();
+    updateAlarm(ctx, afterWrite);
+    if (settings.diagnostics && observation) console.info("AntiScroll unread", observation.kind, observation.source,
+      { mode: next.mode, decisionMs: Math.max(0, performance.timeOrigin + performance.now() - observation.reliableAt) });
+    return snapshotMessage(ctx);
   }
 
-  function tick() {
+  function tick(key) {
     enqueue(async () => {
       await loaded;
-      if (state) await transition({ type: "tick" });
+      const ctx = contexts.get(key);
+      if (ctx) await transition(ctx, { type: "tick" });
     }).catch(() => {});
   }
 
@@ -137,67 +244,70 @@
     if (document) send(tabId, document, { type: "antiscroll:challenge-invalidated" });
   }
 
-  async function forget(tabId, sequence) {
+  async function forget(tabId, sequence, releaseEphemeral = false) {
     const document = documents.get(tabId);
-    if (document && Number.isSafeInteger(sequence)) retired.set(tabId, { ...document, sequence });
+    if (!document) return;
+    const ctx = contexts.get(document.partitionKey);
+    if (Number.isSafeInteger(sequence)) {
+      if (!retired.has(tabId)) retired.set(tabId, new Map());
+      const history = retired.get(tabId);
+      history.delete(document.id);
+      history.set(document.id, { nativeId: document.nativeId, sequence });
+      if (history.size > retiredLimit) history.delete(history.keys().next().value);
+    }
     invalidateChallenge(tabId);
     documents.delete(tabId);
-    if (sourceTab === tabId) {
-      expireNativeLease(Date.now());
-      sourceTab = null;
-      nativeLeaseDeadline = null;
-      await transition({ type: "observation", kind: "unknown" });
+    if (ctx?.sourceTab === tabId) {
+      expireNativeLease(ctx, Date.now());
+      ctx.sourceTab = null;
+      ctx.nativeLeaseDeadline = null;
+      await transition(ctx, { type: "observation", kind: "unknown" });
     }
+    if (releaseEphemeral && ctx && !ctx.persistent) releaseEphemeralContext(ctx.key);
   }
 
   function validObservation(message) {
     return Number.isSafeInteger(message.sequence) && message.sequence > 0 &&
-      ["positive", "zero", "unknown"].includes(message.kind) &&
-      ["badge", "graphql"].includes(message.source) &&
+      ["positive", "zero", "unknown"].includes(message.kind) && ["badge", "graphql"].includes(message.source) &&
       (message.kind !== "zero" || message.source === "badge") &&
+      (message.count === undefined || (message.kind === "unknown" && message.count === null) ||
+        (message.kind === "zero" && message.count === 0) ||
+        (message.kind === "positive" && Number.isSafeInteger(message.count) && message.count > 0)) &&
       Number.isFinite(message.reliableAt) && message.reliableAt >= 0;
   }
 
-  async function observe(tabId, document, message) {
-    if (!validObservation(message) || message.sequence <= document.sequence) {
-      return transition({ type: "tick" });
-    }
+  async function observe(ctx, tabId, document, message) {
+    if (!validObservation(message) || message.sequence <= document.sequence) return transition(ctx, { type: "tick" });
     document.sequence = message.sequence;
-    if (message.kind === document.kind && message.source === document.source) return transition({ type: "tick" });
-    document.kind = message.kind;
-    document.source = message.source;
+    const count = message.kind === "positive" && message.source === "badge" ? message.count ?? null : null;
+    if (message.kind === document.kind && message.source === document.source && count === document.count) return transition(ctx, { type: "tick" });
+    document.kind = message.kind; document.source = message.source; document.count = count;
     if (message.kind === "unknown") {
-      // A new/loading tab cannot erase reliable evidence from another tab.
-      if (sourceTab !== null && sourceTab !== tabId) return transition({ type: "tick" });
-      sourceTab = null;
-      nativeLeaseDeadline = null;
+      if (ctx.sourceTab !== null && ctx.sourceTab !== tabId) return transition(ctx, { type: "tick" });
+      ctx.sourceTab = null;
+      ctx.nativeLeaseDeadline = null;
     } else {
-      // Delayed reports from another tab cannot undo newer reliable evidence.
-      if (message.reliableAt < latestReliableAt) return transition({ type: "tick" });
+      if (message.reliableAt < ctx.latestReliableAt) return transition(ctx, { type: "tick" });
       if (message.source === "graphql") {
-        // A current initialized badge is stronger ongoing evidence than a
-        // sampled startup query requesting another tab's initial state.
-        if (sourceTab !== null && nativeLeaseDeadline === null && state?.unread === "positive") {
-          return transition({ type: "tick" });
-        }
+        if (ctx.sourceTab !== null && ctx.nativeLeaseDeadline === null && ctx.state?.unread === "positive") return transition(ctx, { type: "tick" });
         const now = Date.now();
+        const previousBoundary = ctx.nativeLeaseBoundary !== null && message.reliableAt < ctx.nativeLeaseBoundary ? ctx.nativeLeaseBoundary : Infinity;
         const proposed = Math.floor(Math.min(message.reliableAt + nativeLeaseMs, now + nativeLeaseMs,
-          Number.isFinite(message.nativeLeaseUntil) ? message.nativeLeaseUntil : Infinity));
-        if (proposed <= now) return transition({ type: "tick" });
-        nativeLeaseDeadline = Math.min(nativeLeaseDeadline ?? Infinity, proposed);
-      } else {
-        nativeLeaseDeadline = null;
-      }
-      latestReliableAt = message.reliableAt;
-      sourceTab = tabId;
+          Number.isFinite(message.nativeLeaseUntil) ? message.nativeLeaseUntil : Infinity, previousBoundary));
+        if (proposed <= now) return transition(ctx, { type: "tick" });
+        ctx.nativeLeaseDeadline = Math.min(ctx.nativeLeaseDeadline ?? Infinity, proposed);
+        ctx.nativeLeaseBoundary = ctx.nativeLeaseDeadline;
+      } else { ctx.nativeLeaseDeadline = null; ctx.nativeLeaseBoundary = null; }
+      ctx.latestReliableAt = message.reliableAt;
+      ctx.sourceTab = tabId;
     }
-    return transition({ type: "observation", kind: message.kind }, message);
+    return transition(ctx, { type: "observation", kind: message.kind }, message);
   }
 
   function validSender(message, sender) {
-    return sender.id === browser.runtime.id && sender.frameId === 0 &&
-      Number.isInteger(sender.tab?.id) && sender.tab.id >= 0 && isInstagram(sender.url) &&
-      typeof message.documentId === "string" && message.documentId.length > 0 && message.documentId.length <= 80;
+    return sender.id === browser.runtime.id && sender.frameId === 0 && Number.isInteger(sender.tab?.id) &&
+      sender.tab.id >= 0 && isInstagram(sender.url) && typeof message.documentId === "string" &&
+      message.documentId.length > 0 && message.documentId.length <= 80;
   }
 
   function eligibleTab(sender, message, document) {
@@ -208,47 +318,52 @@
 
   async function handle(message, sender) {
     await loaded;
-    if (nativeLeaseDeadline !== null && Date.now() >= nativeLeaseDeadline) await transition({ type: "tick" });
+    if (!storageReadable) {
+      // A failed read does not mean stored authorization is empty. Do not
+      // create or save a new context until the durable records are known.
+      await loadStorage();
+      if (!storageReadable) return null;
+      for (const ctx of contexts.values()) tick(ctx.key);
+    }
     const tabId = sender.tab.id;
+    const spec = contextKey(sender.tab);
+    const ctx = contextFor(sender.tab);
+    await ensureContext(ctx);
+    if ((ctx.nativeLeaseDeadline !== null && Date.now() >= ctx.nativeLeaseDeadline) || Date.now() < ctx.state.updatedAt) await transition(ctx, { type: "tick" });
     const nativeId = sender.documentId;
     const latestNative = committed.get(tabId);
     if (nativeId && latestNative && nativeId !== latestNative) return null;
     let document = documents.get(tabId);
     if (message.type === "antiscroll:hello") {
-      const old = retired.get(tabId);
-      if (old?.id === message.documentId && old.nativeId === nativeId && message.sequence <= old.sequence) return null;
+      const old = retired.get(tabId)?.get(message.documentId);
+      if (old && old.nativeId === nativeId && message.sequence <= old.sequence) return null;
       if (!validObservation(message)) return null;
-      if (document && (document.id !== message.documentId || document.nativeId !== nativeId)) {
+      if (document && (document.id !== message.documentId || document.nativeId !== nativeId || document.partitionKey !== spec.key)) {
         await forget(tabId, document.sequence);
         document = null;
       }
+      trackEphemeralTab(tabId, ctx);
       if (!document) {
-        document = { id: message.documentId, nativeId, sequence: 0, kind: null, source: null };
+        document = { id: message.documentId, nativeId, sequence: 0, kind: null, source: null, count: null, partitionKey: spec.key };
         documents.set(tabId, document);
       }
-      return observe(tabId, document, message);
+      return observe(ctx, tabId, document, message);
     }
-    if (!document || document.id !== message.documentId || document.nativeId !== nativeId) return null;
+    if (!document || document.partitionKey !== spec.key || document.id !== message.documentId || document.nativeId !== nativeId) return null;
     switch (message.type) {
-      case "antiscroll:observation":
-        return observe(tabId, document, message);
-      case "antiscroll:sync":
-        return transition({ type: "tick" });
+      case "antiscroll:observation": return observe(ctx, tabId, document, message);
+      case "antiscroll:sync": return transition(ctx, { type: "tick" });
       case "antiscroll:pagehide":
-        if (Number.isSafeInteger(message.sequence) && message.sequence >= document.sequence) {
-          await forget(tabId, message.sequence);
-        }
+        if (Number.isSafeInteger(message.sequence) && message.sequence >= document.sequence) await forget(tabId, message.sequence);
         return null;
       case "antiscroll:challenge-start": {
         if (!eligibleTab(sender, message, document)) return null;
-        await transition({ type: "tick" });
-        if (!storageHealthy || ["CHECKING", "FULL"].includes(currentSnapshot.mode)) return null;
+        await transition(ctx, { type: "tick" });
+        if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return null;
         const pending = challenges.get(tabId);
         if (pending) return pending;
-        const challenge = AntiScrollChallenge.createChallenge({ wordCount: settings.wordCount,
-          waitMs: settings.waitSeconds * 1000, now: Date.now() });
-        challenges.set(tabId, challenge);
-        return challenge;
+        const challenge = AntiScrollChallenge.createChallenge({ wordCount: settings.wordCount, waitMs: settings.waitSeconds * 1000, now: Date.now() });
+        challenges.set(tabId, challenge); return challenge;
       }
       case "antiscroll:challenge-cancel":
         if (challenges.get(tabId)?.id === message.id) challenges.delete(tabId);
@@ -256,73 +371,75 @@
       case "antiscroll:challenge-submit": {
         if (!eligibleTab(sender, message, document)) return false;
         const challenge = challenges.get(tabId);
-        if (!challenge || challenge.id !== message.id || typeof message.input !== "string" ||
-            message.input.length > 2000 || !AntiScrollChallenge.isComplete(challenge, message.input, Date.now())) return false;
-        await transition({ type: "tick" });
-        if (!storageHealthy || ["CHECKING", "FULL"].includes(currentSnapshot.mode)) return false;
-        challenges.clear();
-        await transition({ type: "start-full" });
-        return currentSnapshot.mode === "FULL";
+        if (!challenge || challenge.id !== message.id || typeof message.input !== "string" || message.input.length > 2000 ||
+            !AntiScrollChallenge.isComplete(challenge, message.input, Date.now())) return false;
+        await transition(ctx, { type: "tick" });
+        if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return false;
+        challenges.delete(tabId);
+        await transition(ctx, { type: "start-full" });
+        return ctx.currentSnapshot?.mode === "FULL";
       }
-      default:
-        return null;
+      default: return null;
     }
   }
 
-  const requestTypes = new Set(["antiscroll:hello", "antiscroll:observation", "antiscroll:sync",
-    "antiscroll:pagehide", "antiscroll:challenge-start", "antiscroll:challenge-cancel", "antiscroll:challenge-submit"]);
+  const requestTypes = new Set(["antiscroll:hello", "antiscroll:observation", "antiscroll:sync", "antiscroll:pagehide",
+    "antiscroll:challenge-start", "antiscroll:challenge-cancel", "antiscroll:challenge-submit"]);
   browser.runtime.onMessage.addListener((message, sender) => {
     if (!requestTypes.has(message?.type) || !validSender(message, sender)) return;
     return enqueue(() => handle(message, sender));
   });
 
-  browser.alarms.onAlarm.addListener(alarm => { if (alarm.name === alarmName) tick(); });
+  browser.alarms.onAlarm.addListener(alarm => {
+    if (typeof alarm.name !== "string" || !alarm.name.startsWith(alarmPrefix)) return;
+    const key = decodeURIComponent(alarm.name.slice(alarmPrefix.length));
+    tick(key);
+  });
   browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
     activeTabs.set(windowId, tabId);
     enqueue(async () => {
       for (const id of challenges.keys()) if (id !== tabId) invalidateChallenge(id);
-      await loaded;
-      if (state) await transition({ type: "tick" });
+      const document = documents.get(tabId);
+      const ctx = document && contexts.get(document.partitionKey);
+      if (ctx) await transition(ctx, { type: "tick" });
     }).catch(() => {});
   });
   browser.tabs.onRemoved.addListener(tabId => {
-    committed.delete(tabId);
-    retired.delete(tabId);
+    committed.delete(tabId); retired.delete(tabId);
     for (const [windowId, activeTab] of activeTabs) if (activeTab === tabId) activeTabs.delete(windowId);
-    enqueue(() => forget(tabId)).catch(() => {});
+    enqueue(async () => {
+      await forget(tabId, undefined, true);
+      releaseEphemeralTab(tabId);
+    }).catch(() => {});
   });
   browser.tabs.onUpdated.addListener((tabId, change) => {
     const document = documents.get(tabId);
     if (!document || !(change.status === "loading" || (change.url && !isInstagram(change.url)))) return;
-    // Cross-origin URLs may be absent under scoped host permissions. Native
-    // loading status still invalidates a tracked document when it leaves.
-    enqueue(async () => {
-      if (documents.get(tabId) === document) await forget(tabId, document.sequence);
-    }).catch(() => {});
+    enqueue(async () => { if (documents.get(tabId) === document) await forget(tabId, document.sequence); }).catch(() => {});
   });
   browser.webNavigation.onCommitted.addListener(details => {
     if (details.frameId !== 0) return;
     if (details.documentId) committed.set(details.tabId, details.documentId);
     enqueue(async () => {
       const document = documents.get(details.tabId);
-      if (document && details.documentId && committed.get(details.tabId) === details.documentId &&
-          document.nativeId !== details.documentId) await forget(details.tabId, document.sequence);
+      if (document && details.documentId && committed.get(details.tabId) === details.documentId && document.nativeId !== details.documentId) {
+        await forget(details.tabId, document.sequence);
+      }
     }).catch(() => {});
   }, instagram);
   browser.webNavigation.onHistoryStateUpdated.addListener(details => {
     if (details.frameId !== 0) return;
     const document = documents.get(details.tabId);
-    if (document && (!details.documentId || details.documentId === document.nativeId)) {
-      send(details.tabId, document, { type: "antiscroll:route-changed" });
-    }
+    if (document && (!details.documentId || details.documentId === document.nativeId)) send(details.tabId, document, { type: "antiscroll:route-changed" });
   }, instagram);
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes.settings) return;
     enqueue(async () => {
-      await loaded;
-      settings = AntiScrollSettings.normalize(changes.settings.newValue);
-      if (state) await transition({ type: "tick" });
+      await loaded; settings = AntiScrollSettings.normalize(changes.settings.newValue);
+      for (const ctx of contexts.values()) await transition(ctx, { type: "tick" });
     }).catch(() => {});
   });
-  loaded.then(() => { if (state) tick(); }).catch(() => {});
+  loaded.then(() => {
+    for (const ctx of contexts.values()) tick(ctx.key);
+  }).catch(() => {});
 })();
