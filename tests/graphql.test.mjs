@@ -178,6 +178,25 @@ test('malformed and oversized response streams are passed through and summarized
   }
 });
 
+test('an oversized response stays connected and passes every later byte through without retaining it', () => {
+  const published = [];
+  const h = fixture({ onResult: value => published.push(value) });
+  h.fire(request());
+  const filter = h.filters.get('request-1');
+  const first = new Uint8Array(512 * 1024);
+  const trailing = encoder.encode('sensitive trailing response bytes');
+  filter.ondata({ data: first.buffer });
+  assert.equal(filter.disconnectCount, 0, 'exceeding the budget does not disconnect the native stream');
+  filter.ondata({ data: trailing.buffer });
+  assert.equal(filter.disconnectCount, 0);
+  filter.onstop();
+  assert.deepEqual(bytes(...filter.written), [...first, ...trailing]);
+  assert.equal(filter.disconnectCount, 1);
+  assert.equal(published.length, 1);
+  assert.equal(published[0].result.kind, 'unknown');
+  assert.equal(JSON.stringify(published).includes('sensitive'), false);
+});
+
 test('early disconnect, native filter errors, and write exceptions publish one unknown result', () => {
   const earlyResults = [];
   const earlyHarness = fixture({ onResult: result => earlyResults.push(result) });

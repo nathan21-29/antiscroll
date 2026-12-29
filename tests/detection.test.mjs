@@ -107,6 +107,167 @@ test('replacing the inbox anchor resets readiness to unknown', () => {
   }
 });
 
+test('a title change invalidates a replaced inbox anchor without waiting for its ancestor observer', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+    env.replaceAnchor(new FakeAnchor());
+    env.document.title = '(2) Instagram';
+    notify(env.head.title);
+    assert.equal(results.at(-1).kind, 'unknown');
+    assert.equal(results.at(-1).titleCount, 2);
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
+test('moving the inbox anchor resets readiness before the structural observer runs', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+    env.anchor.parentElement = { parentElement: env.document.documentElement };
+    env.anchor.setBadge(null);
+    // A badge mutation can be queued before the reparenting mutation.
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'unknown');
+    assert.ok(!results.some((result) => result.kind === 'zero'));
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
+test('a same-path detach and reinsert invalidates readiness before the structural callback', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+
+    // A framework can remove and reinsert the same ancestor during one task,
+    // leaving the final DOM path identical even though its badge was rebuilt.
+    const structure = FakeObserver.instances.find(observer => observer.active && observer.targets.has(env.nav));
+    structure.records.push({ removedNodes: [env.nav] }, { removedNodes: [] });
+    env.anchor.setBadge(null);
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'unknown');
+    assert.ok(!results.some(result => result.kind === 'zero'));
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
+test('same-path anchor removal invalidates readiness when the structural observer runs first', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+    env.anchor.setBadge(null);
+    const structure = FakeObserver.instances.find(observer => observer.active && observer.targets.has(env.nav));
+    structure.callback([{ removedNodes: [env.anchor] }, { removedNodes: [] }]);
+    assert.equal(results.at(-1).kind, 'unknown');
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
+test('unrelated ancestor child removals do not invalidate an initialized badge', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+    const structure = FakeObserver.instances.find(observer => observer.active && observer.targets.has(env.nav));
+    structure.records.push({ removedNodes: [{}] });
+    env.anchor.setBadge(null);
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'zero');
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
+test('unsupported text on the known numeric badge is unknown until a positive is observed again', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+    env.anchor.span.textContent = '1 unread';
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'unknown');
+    env.anchor.setBadge(null);
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'unknown');
+    env.anchor.setBadge('9+');
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'positive');
+    env.anchor.span.textContent = '';
+    notify(env.anchor);
+    assert.equal(results.at(-1).kind, 'zero');
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
 test('pathname changes invalidate prior badge readiness before another empty observation', () => {
   const env = makeEnvironment();
   env.document.location = { pathname: '/' };
@@ -165,6 +326,42 @@ test('early root and head replacement reattaches root, head, and title observers
   }
 });
 
+test('a queued title mutation cannot replay a detached root badge into the new document episode', () => {
+  const env = makeEnvironment();
+  const oldDocument = globalThis.document;
+  const oldObserver = globalThis.MutationObserver;
+  globalThis.document = env.document;
+  globalThis.MutationObserver = FakeObserver;
+  FakeObserver.instances = [];
+
+  try {
+    const results = [];
+    const stop = detection.start((result) => results.push(result));
+    env.anchor.setBadge('1');
+    notify(env.anchor);
+    const oldTitle = env.head.title;
+    const root = { parentElement: null };
+    const head = { parentElement: root, title: { textContent: '(2) Instagram' } };
+    env.replaceAnchor(new FakeAnchor());
+    env.nav.parentElement = root;
+    env.document.documentElement = root;
+    env.document.head = head;
+    env.document.title = '(2) Instagram';
+    const beforeReplacement = results.length;
+
+    // The old title observer may run before the queued document/root observer.
+    notify(oldTitle);
+    assert.equal(results.at(-1).kind, 'unknown');
+    assert.equal(results.at(-1).titleCount, 2);
+    assert.ok(results.slice(beforeReplacement).every(result => result.kind === 'unknown'));
+    notify(env.document);
+    stop();
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.MutationObserver = oldObserver;
+  }
+});
+
 test('discovery ignores disconnected and unrelated additions without rescanning the document', () => {
   const env = makeEnvironment({ empty: true });
   const oldDocument = globalThis.document;
@@ -207,15 +404,25 @@ class FakeObserver {
   constructor(callback) {
     this.callback = callback;
     this.target = null;
+    this.targets = new Set();
+    this.records = [];
     this.active = false;
     FakeObserver.instances.push(this);
   }
-  observe(target) {
+  observe(target, options) {
     this.target = target;
+    this.options = options;
+    this.targets.add(target);
     this.active = true;
   }
   disconnect() {
+    this.records = [];
     this.active = false;
+  }
+  takeRecords() {
+    const records = this.records;
+    this.records = [];
+    return records;
   }
 }
 
@@ -232,6 +439,9 @@ class FakeAnchor {
   }
   querySelectorAll(selector) {
     return selector === 'span' && this.span ? [this.span] : [];
+  }
+  contains(node) {
+    return this.span === node && node !== null;
   }
   matches(selector) {
     return selector === 'a[href="/direct/inbox/"]' && this.href === '/direct/inbox/';
@@ -291,7 +501,7 @@ function notifyActiveAncestors() {
 
 function notifyDiscovery(target, records) {
   for (const observer of FakeObserver.instances) {
-    if (observer.active && observer.target === target && observer.callback.length > 0) {
+    if (observer.active && observer.target === target && observer.options.subtree && observer.options.attributes) {
       observer.callback(records);
     }
   }

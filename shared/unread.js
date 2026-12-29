@@ -63,6 +63,7 @@
 
     const sampledCount = edges.length;
     let unreadCount = 0;
+    let observedViewer = null;
     const countedThreads = new Set();
 
     for (const edge of edges) {
@@ -73,6 +74,12 @@
 
       const threadId = normalizeId(thread.id);
       const viewerId = normalizeId(thread.viewer?.interop_messaging_user_fbid);
+      if (viewerId !== null) {
+        // Rows in one mailbox sample must belong to the same viewer. Do not
+        // report a candidate from an inconsistent account/session response.
+        if (observedViewer !== null && observedViewer !== viewerId) return unknown(sampledCount, coverage);
+        observedViewer = viewerId;
+      }
       const activity = timestamp(thread.last_activity_timestamp_ms);
       const unreadFlag = thread.marked_as_unread;
       const receipts = thread.slide_read_receipts;

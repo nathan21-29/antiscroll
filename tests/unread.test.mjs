@@ -141,6 +141,21 @@ test('duplicate positive rows count the same thread only once', () => {
   assert.equal(result.count, 1);
 });
 
+test('inconsistent viewer identities in a single mailbox sample are unknown', () => {
+  const first = thread({ last_activity_timestamp_ms: '3000' });
+  const second = thread({
+    id: 'thread-2',
+    viewer: { interop_messaging_user_fbid: 'viewer-2' },
+    slide_read_receipts: [{ participant_fbid: 'viewer-2', watermark_timestamp_ms: '2000' }],
+  });
+  for (const threads of [[first, second], [second, first]]) {
+    const result = classifyGraphQL(operation, payload({ threads }));
+    assert.deepEqual({ ...result }, {
+      kind: 'unknown', count: null, source: 'graphql', sampledCount: 2, coverage: 'complete',
+    });
+  }
+});
+
 test('classification is stateless across calls; ordering policy remains with its caller', () => {
   const positive = payload({ threads: [thread({ last_activity_timestamp_ms: '3000' })] });
   const unknown = payload({ threads: [thread()] });

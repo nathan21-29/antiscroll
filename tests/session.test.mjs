@@ -7,7 +7,7 @@ const observationSource = await readFile(new URL('../shared/observation.js', imp
 const sessionSource = await readFile(new URL('../content/observation-session.js', import.meta.url), 'utf8');
 const backgroundSource = await readFile(new URL('../background.js', import.meta.url), 'utf8');
 
-function createSessionHarness() {
+function createSessionHarness({ timeOrigin = 1_000_000 } = {}) {
   const messages = [];
   const events = new Map();
   let messageListener;
@@ -22,7 +22,7 @@ function createSessionHarness() {
   const context = vm.createContext({
     crypto: { randomUUID: () => 'doc-v1' },
     Date: { now: () => dateNow },
-    performance: { timeOrigin: 1_000_000, now: () => now },
+    performance: { timeOrigin, now: () => now },
     setTimeout(callback, delay) {
       const id = ++timerId;
       timers.set(id, { callback, due: now + delay });
@@ -98,6 +98,17 @@ test('session exposes an initial anonymous unknown observation', () => {
   });
 });
 
+test('the first document accepts a native request from its navigation millisecond', () => {
+  const h = createSessionHarness({ timeOrigin: 1_000_000.75 });
+  const count = h.messages.length;
+  h.send(graphMessage({}, { requestStartedAt: 999_999 }));
+  assert.equal(h.messages.length, count);
+  // The native document ID already ties this request to the correct new
+  // document, even if its startup request precedes content-script setup.
+  h.send(graphMessage({}, { requestStartedAt: 1_000_000 }));
+  assert.equal(h.api.getCurrent().kind, 'positive');
+});
+
 test('only same-extension sanitized native messages with valid schemas are accepted', () => {
   const h = createSessionHarness();
   const initialCount = h.messages.length;
@@ -154,7 +165,8 @@ test('route and root changes start a new evidence episode and reject stale nativ
   h.send(graphMessage({}, { requestStartedAt: 1_000_010 }));
   h.setPath('/direct/inbox/');
   h.setDateNow(1_000_100);
-  h.badge({ kind: 'unknown', count: null, source: 'badge', observedAt: 40 });
+  h.setNow(100);
+  h.badge({ kind: 'unknown', count: null, source: 'badge', observedAt: 100 });
   assert.equal(h.messages.at(-1).kind, 'unknown');
   const countAfterRoute = h.messages.length;
   h.send(graphMessage({}, { requestStartedAt: 1_000_020 }));
@@ -162,11 +174,15 @@ test('route and root changes start a new evidence episode and reject stale nativ
 
   h.replaceRoot();
   h.setDateNow(1_000_200);
-  h.badge({ kind: 'unknown', count: null, source: 'badge', observedAt: 50 });
+  h.setNow(200);
+  h.badge({ kind: 'unknown', count: null, source: 'badge', observedAt: 200 });
   assert.equal(h.messages.at(-1).kind, 'unknown');
   const countAfterRoot = h.messages.length;
-  h.send(graphMessage({}, { requestStartedAt: 1_000_030 }));
+  h.send(graphMessage({}, { requestStartedAt: 1_000_200 }));
   assert.equal(h.messages.length, countAfterRoot);
+  h.setNow(210);
+  h.send(graphMessage({}, { requestStartedAt: 1_000_201, reliableAt: 1_000_209 }));
+  assert.equal(h.api.getCurrent().kind, 'positive');
 });
 
 test('history-only route change synchronously resets the episode and reacquires the badge', () => {
@@ -174,6 +190,7 @@ test('history-only route change synchronously resets the episode and reacquires 
   h.send(graphMessage({}));
   h.setPath('/direct/inbox/');
   h.setDateNow(1_000_100);
+  h.setNow(100);
   assert.equal(h.api.reconcile(), true);
   assert.equal(h.stopped, 1);
   assert.equal(h.api.getCurrent().kind, 'unknown');
@@ -181,6 +198,22 @@ test('history-only route change synchronously resets the episode and reacquires 
   h.send(graphMessage({}));
   assert.equal(h.messages.length, count);
   assert.equal(h.api.reconcile(), false);
+});
+
+test('a route episode rejects requests in the ambiguous reset millisecond', () => {
+  const h = createSessionHarness();
+  h.setNow(100.75);
+  h.setDateNow(1_000_100);
+  h.setPath('/direct/inbox/');
+  assert.equal(h.api.reconcile(), true);
+  const count = h.messages.length;
+  h.send(graphMessage({}, { requestStartedAt: 1_000_099 }));
+  h.send(graphMessage({}, { requestStartedAt: 1_000_100 }));
+  assert.equal(h.messages.length, count);
+  assert.equal(h.api.getCurrent().kind, 'unknown');
+  h.setNow(110);
+  h.send(graphMessage({}, { requestStartedAt: 1_000_101, reliableAt: 1_000_109 }));
+  assert.equal(h.api.getCurrent().kind, 'positive');
 });
 
 test('native-only positive expires to unknown; startup responses do not extend or recreate the lease', () => {
@@ -231,9 +264,17 @@ test('pagehide stops observation and pageshow resets the episode before restarti
   const countAfterHide = h.messages.length;
   h.send(graphMessage({}));
   assert.equal(h.messages.length, countAfterHide);
+  h.setDateNow(1_000_100);
+  h.setNow(100);
   h.events.get('pageshow')();
   assert.equal(h.messages.at(-1).kind, 'unknown');
   assert.ok(h.messages.at(-1).sequence > 1);
+  const countAfterShow = h.messages.length;
+  h.send(graphMessage({}, { requestStartedAt: 1_000_100 }));
+  assert.equal(h.messages.length, countAfterShow);
+  h.setNow(110);
+  h.send(graphMessage({}, { requestStartedAt: 1_000_101, reliableAt: 1_000_109 }));
+  assert.equal(h.api.getCurrent().kind, 'positive');
 });
 
 test('background forwards only to the originating tab and documentId', async () => {

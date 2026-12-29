@@ -4,15 +4,19 @@
   const inboxSelector = 'a[href="/direct/inbox/"]';
   let stopCurrent = null;
 
-  function parseBadge(anchor) {
+  function findBadge(anchor) {
     if (!anchor || typeof anchor.querySelectorAll !== "function") return null;
     for (const span of anchor.querySelectorAll("span")) {
       const text = span.textContent?.trim();
       if (!text || !/^\d+\+?$/.test(text)) continue;
       const count = Number.parseInt(text, 10);
-      if (Number.isSafeInteger(count)) return count;
+      if (Number.isSafeInteger(count)) return { element: span, count };
     }
     return null;
+  }
+
+  function parseBadge(anchor) {
+    return findBadge(anchor)?.count ?? null;
   }
 
   function parseTitle(title) {
@@ -37,6 +41,7 @@
     let anchor = null;
     let anchorPath = [];
     let initializedAnchor = null;
+    let initializedBadge = null;
     let badgeKind = "unknown";
     let badgeCount = null;
     let lastSignature = null;
@@ -75,6 +80,31 @@
       emit(kind, count);
     }
 
+    function resetBadgeReadiness() {
+      initializedAnchor = null;
+      initializedBadge = null;
+    }
+
+    function readBadge() {
+      const badge = findBadge(anchor);
+      if (badge && badge.count > 0) {
+        initializedAnchor = anchor;
+        initializedBadge = badge.element;
+        setBadgeResult("positive", badge.count);
+      } else if (initializedAnchor === anchor) {
+        // A known badge may be removed or emptied on read. Unsupported text
+        // still occupying that badge is ambiguous and invalidates readiness.
+        if (!badge && anchor.contains(initializedBadge) && initializedBadge.textContent?.trim()) {
+          resetBadgeReadiness();
+          setBadgeResult("unknown");
+        } else {
+          setBadgeResult("zero", 0);
+        }
+      } else {
+        setBadgeResult("unknown");
+      }
+    }
+
     function pathFromAnchor(node) {
       const path = [];
       let parent = node?.parentElement;
@@ -94,14 +124,11 @@
       const nextPathname = currentPathname();
       if (nextPathname === routePathname) return false;
       routePathname = nextPathname;
-      initializedAnchor = null;
+      resetBadgeReadiness();
       setBadgeResult("unknown");
-      if (anchor?.isConnected && anchor.matches?.(inboxSelector)) {
-        const count = parseBadge(anchor);
-        if (count !== null && count > 0) {
-          initializedAnchor = anchor;
-          setBadgeResult("positive", count);
-        }
+      if (doc.documentElement === root && anchor?.isConnected && anchor.matches?.(inboxSelector) &&
+          samePath(pathFromAnchor(anchor), anchorPath)) {
+        readBadge();
       }
       return true;
     }
@@ -116,10 +143,10 @@
       disconnectAncestorObserver();
       if (!anchor || !root) return;
       anchorPath = pathFromAnchor(anchor);
-      ancestorObserver = new Observer(() => {
+      ancestorObserver = new Observer(records => {
         if (stopped) return;
         resetForRouteChange();
-        reconcileCurrentAnchor();
+        reconcileCurrentAnchor(records);
       });
       for (const parent of anchorPath) {
         ancestorObserver.observe(parent, { childList: true });
@@ -137,7 +164,7 @@
       badgeObserver = null;
       disconnectAncestorObserver();
       anchor = null;
-      initializedAnchor = null;
+      resetBadgeReadiness();
       setBadgeResult("unknown");
       searchForAnchor();
     }
@@ -148,7 +175,7 @@
         badgeObserver?.disconnect();
         disconnectAncestorObserver();
         anchor = nextAnchor;
-        initializedAnchor = null;
+        resetBadgeReadiness();
         stopSearching();
         setBadgeResult("unknown");
       }
@@ -157,19 +184,12 @@
       badgeObserver = new Observer(() => {
         if (stopped || !anchor) return;
         resetForRouteChange();
-        if (!anchor.isConnected || !anchor.matches?.(inboxSelector)) {
-          detachAnchor();
+        if (doc.documentElement !== root) {
+          reconcileRoot();
           return;
         }
-        const count = parseBadge(anchor);
-        if (count !== null && count > 0) {
-          initializedAnchor = anchor;
-          setBadgeResult("positive", count);
-        } else if (initializedAnchor === anchor) {
-          setBadgeResult("zero", 0);
-        } else {
-          setBadgeResult("unknown");
-        }
+        reconcileCurrentAnchor();
+        if (anchor) readBadge();
       });
       badgeObserver.observe(anchor, {
         childList: true,
@@ -179,13 +199,7 @@
         attributeFilter: ["href"],
       });
 
-      const count = parseBadge(anchor);
-      if (count !== null && count > 0) {
-        initializedAnchor = anchor;
-        setBadgeResult("positive", count);
-      } else {
-        setBadgeResult("unknown");
-      }
+      readBadge();
     }
 
     function candidateFromNode(node) {
@@ -229,7 +243,16 @@
       }
     }
 
-    function reconcileCurrentAnchor() {
+    function pathWasRemoved(records) {
+      for (const record of records) {
+        for (const node of record.removedNodes) {
+          if (node === anchor || anchorPath.includes(node)) return true;
+        }
+      }
+      return false;
+    }
+
+    function reconcileCurrentAnchor(records = []) {
       if (!anchor) {
         searchForAnchor();
         return;
@@ -239,7 +262,24 @@
         return;
       }
       const nextPath = pathFromAnchor(anchor);
-      if (!samePath(nextPath, anchorPath)) attachAnchor(anchor, true);
+      // Badge/title callbacks can precede a queued structural callback. A
+      // removed path may even have been reinserted at its original position,
+      // so checking the final ancestry alone cannot establish readiness.
+      const pending = ancestorObserver?.takeRecords() ?? [];
+      if (!samePath(nextPath, anchorPath) || pathWasRemoved(records) || pathWasRemoved(pending)) {
+        attachAnchor(anchor, true);
+      }
+    }
+
+    function onTitleChange() {
+      if (stopped) return;
+      // Title notifications can be delivered before a queued root, ancestor,
+      // or badge mutation. Never attach a new title to stale badge evidence.
+      resetForRouteChange();
+      reconcileRoot();
+      if (anchor) reconcileCurrentAnchor();
+      if (anchor) readBadge();
+      else emit(badgeKind, badgeCount);
     }
 
     function syncTitleTarget() {
@@ -249,17 +289,14 @@
       titleObserver = null;
       observedTitle = title;
       if (title) {
-        titleObserver = new Observer(() => {
-          resetForRouteChange();
-          emit(badgeKind, badgeCount);
-        });
+        titleObserver = new Observer(onTitleChange);
         titleObserver.observe(title, {
           childList: true,
           characterData: true,
           subtree: true,
         });
       }
-      emit(badgeKind, badgeCount);
+      onTitleChange();
     }
 
     function syncHeadTarget() {
@@ -284,7 +321,7 @@
       badgeObserver = null;
       disconnectAncestorObserver();
       anchor = null;
-      initializedAnchor = null;
+      resetBadgeReadiness();
       stopSearching();
       setBadgeResult("unknown");
       syncHeadTarget();
@@ -314,9 +351,7 @@
     if (root) rootObserver.observe(root, { childList: true });
     emit("unknown");
     syncHeadTarget();
-    const initialAnchor = doc.querySelector(inboxSelector);
-    if (initialAnchor) attachAnchor(initialAnchor);
-    else searchForAnchor();
+    searchForAnchor();
 
     const onPopState = () => {
       resetForRouteChange();

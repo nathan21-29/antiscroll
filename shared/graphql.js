@@ -70,6 +70,7 @@
       let chunks = [];
       let size = 0;
       let finished = false;
+      let inspectionDisabled = false;
 
       function complete(result, disconnect = true) {
         if (finished) return;
@@ -87,8 +88,12 @@
         // original buffer even when the copy or inspection fails.
         let chunk;
         try {
-          size += event.data.byteLength;
-          if (size <= responseLimit) chunk = event.data.slice(0);
+          size = Math.min(responseLimit + 1, size + event.data.byteLength);
+          if (!inspectionDisabled && size <= responseLimit) chunk = event.data.slice(0);
+          else if (!inspectionDisabled) {
+            inspectionDisabled = true;
+            chunks = [];
+          }
         } catch { /* Inspection failure does not affect forwarding. */ }
         try {
           filter.write(event.data);
@@ -96,8 +101,11 @@
           complete(unknown());
           return;
         }
+        if (inspectionDisabled) return;
         if (!chunk) {
-          complete(unknown());
+          // Stop inspecting but keep the native response flowing unchanged.
+          inspectionDisabled = true;
+          chunks = [];
           return;
         }
         chunks.push(chunk);
@@ -109,13 +117,15 @@
         // decoding or classifying so the native app need not wait for parsing.
         try { filter.disconnect(); } catch { /* Stream already ended. */ }
         let result = unknown();
-        try {
-          const decoder = new TextDecoder("utf-8", { fatal: true });
-          let text = "";
-          for (const chunk of chunks) text += decoder.decode(chunk, { stream: true });
-          text += decoder.decode();
-          result = classify(operation, JSON.parse(text));
-        } catch { /* Unsupported or malformed responses remain unknown. */ }
+        if (!inspectionDisabled) {
+          try {
+            const decoder = new TextDecoder("utf-8", { fatal: true });
+            let text = "";
+            for (const chunk of chunks) text += decoder.decode(chunk, { stream: true });
+            text += decoder.decode();
+            result = classify(operation, JSON.parse(text));
+          } catch { /* Unsupported or malformed responses remain unknown. */ }
+        }
         complete(result, false);
       };
 

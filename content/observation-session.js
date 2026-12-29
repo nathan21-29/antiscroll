@@ -8,7 +8,9 @@
   let current = null;
   let root = document.documentElement;
   let pathname = location.pathname;
-  let session = AntiScrollObservation.createObservationSession(documentId, performance.timeOrigin);
+  // A native document ID already isolates the first episode. Firefox records
+  // request starts in whole epoch milliseconds, including the navigation ms.
+  let session = AntiScrollObservation.createObservationSession(documentId, Math.floor(performance.timeOrigin));
   let stopBadge = null;
   let active = true;
   let nativeLeaseUntil = null;
@@ -50,12 +52,15 @@
     acceptNativeSince = -Infinity;
     root = document.documentElement;
     pathname = location.pathname;
-    session = AntiScrollObservation.createObservationSession(documentId, Date.now());
+    const observedAt = performance.now();
+    // Firefox's webRequest timeStamp comes from Date.now(). Exclude the
+    // entire reset millisecond, where an old and a new request are ambiguous.
+    session = AntiScrollObservation.createObservationSession(documentId, Date.now() + 1);
     publish(session.badge({
       kind: "unknown",
       count: null,
       source: "badge",
-      observedAt: performance.now(),
+      observedAt,
       titleCount: AntiScrollDetection.parseTitle(document.title),
     }), 0);
   }
