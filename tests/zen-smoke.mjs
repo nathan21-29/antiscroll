@@ -15,7 +15,9 @@ const profileRoot = await mkdtemp(path.join(tempRoot, 'zen-smoke-'));
 const profilePath = path.join(profileRoot, 'profile');
 const fixtureExtensionPath = path.join(profileRoot, 'fixture-extension');
 const authorizationExtensionPath = path.join(profileRoot, 'authorization-extension');
+const mediaObserverPath = path.join(profileRoot, 'media-observer');
 const slowBodyMs = 1200;
+const reducedMotion = process.env.ANTISCROLL_REDUCED_MOTION !== '0';
 let browserProcess;
 let socket;
 let server;
@@ -99,6 +101,8 @@ async function readAuthorization(context) {
       ? JSON.parse(document.documentElement.getAttribute('data-smoke-first-frame')) : null,
     stored: document.documentElement?.getAttribute('data-smoke-authorization')
       ? JSON.parse(document.documentElement.getAttribute('data-smoke-authorization')) : null,
+    tabContext: document.documentElement?.getAttribute('data-smoke-tab-context')
+      ? JSON.parse(document.documentElement.getAttribute('data-smoke-tab-context')) : null,
     draft: document.getElementById('draft')?.value ?? null,
     gateStatus: document.getElementById('antiscroll-gate')?.shadowRoot?.getElementById('gate-status')?.textContent ?? null,
   })`);
@@ -144,6 +148,227 @@ async function typeText(context, text) {
   }] });
 }
 
+const gateShadow = "document.getElementById('antiscroll-gate').shadowRoot";
+const challengeInput = `${gateShadow}.getElementById('antiscroll-typing-input')`;
+
+async function readTape(context) {
+  return JSON.parse(await evaluate(context, `(() => {
+    const shadow = ${gateShadow};
+    const viewport = shadow.querySelector('.challenge-prompt');
+    const track = viewport?.querySelector('.challenge-track');
+    const marker = viewport?.querySelector('.challenge-current');
+    if (!viewport || !track || !marker) return JSON.stringify(null);
+    const box = element => {
+      const r = element.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height, centerX: r.x + r.width / 2 };
+    };
+    return JSON.stringify({
+      viewport: box(viewport), track: box(track), marker: box(marker),
+      pageWidth: document.documentElement.scrollWidth, windowWidth: innerWidth,
+      transform: getComputedStyle(track).transform,
+      input: shadow.getElementById('antiscroll-typing-input').value,
+      focused: shadow.activeElement?.id === 'antiscroll-typing-input',
+      letters: track.children.length,
+    });
+  })()`));
+}
+
+async function assertTape(context, expectedText) {
+  await waitForValue(context, `(() => {
+    const shadow = ${gateShadow};
+    const viewport = shadow.querySelector('.challenge-prompt')?.getBoundingClientRect();
+    const marker = shadow.querySelector('.challenge-current')?.getBoundingClientRect();
+    return Boolean(viewport && marker &&
+      Math.abs(marker.x + marker.width / 2 - viewport.x - viewport.width / 2) < 2);
+  })()`, Boolean, 'current letter did not settle at the tape center');
+  const tape = await readTape(context);
+  assert.ok(tape, 'typing tape and current marker must exist');
+  assert.equal(tape.input, expectedText, 'typing draft must survive tape updates');
+  assert.equal(tape.pageWidth, tape.windowWidth, 'tape must not overflow the page');
+  assert.ok(tape.marker.x >= tape.viewport.x - 1 &&
+    tape.marker.x + tape.marker.width <= tape.viewport.x + tape.viewport.width + 1,
+    `current letter is outside the tape: ${JSON.stringify(tape)}`);
+  assert.ok(tape.marker.y >= tape.viewport.y - 1 &&
+    tape.marker.y + tape.marker.height <= tape.viewport.y + tape.viewport.height + 1,
+    `current letter wrapped off the tape: ${JSON.stringify(tape)}`);
+  return tape;
+}
+
+async function prepareTapeMotion(context) {
+  await evaluate(context, `(() => {
+    const shadow = ${gateShadow};
+    const input = shadow.getElementById('antiscroll-typing-input');
+    const track = shadow.querySelector('.challenge-track');
+    const samples = [new DOMMatrixReadOnly(getComputedStyle(track).transform).m41];
+    input.addEventListener('keydown', () => {
+      const keyboard = shadow.querySelector('.challenge-keyboard');
+      const key = shadow.querySelector('.challenge-pressed');
+      keyboard.dataset.pressed = key?.textContent ?? '';
+      keyboard.dataset.wrong = String(Boolean(key?.classList.contains('challenge-wrong')));
+    }, { once: true });
+    input.addEventListener('input', () => {
+      let frames = 0;
+      function sample() {
+        samples.push(new DOMMatrixReadOnly(getComputedStyle(track).transform).m41);
+        if (++frames < 12) requestAnimationFrame(sample);
+        else track.dataset.smokeMotion = JSON.stringify(samples);
+      }
+      requestAnimationFrame(sample);
+    }, { once: true });
+    return true;
+  })()`);
+}
+
+async function assertTapeMotion(context) {
+  const raw = await waitForValue(context, `${gateShadow}.querySelector('.challenge-track').dataset.smokeMotion ?? null`,
+    value => typeof value === 'string', 'typing tape animation was not sampled');
+  const samples = JSON.parse(raw);
+  const first = samples[0], last = samples.at(-1);
+  assert.ok(Math.abs(last - first) > 1, 'typing should move the track');
+  assert.ok(samples.some(value => value > Math.min(first, last) + .2 && value < Math.max(first, last) - .2),
+    `typing should interpolate the track transform: ${JSON.stringify(samples)}`);
+  assert.equal(await evaluate(context, `${gateShadow}.querySelector('.challenge-keyboard').dataset.pressed`), 'x',
+    'keyboard must show the pressed lowercase key during a trusted keydown');
+  assert.equal(await evaluate(context, `${gateShadow}.querySelector('.challenge-keyboard').dataset.wrong`), 'true',
+    'keyboard must mark an incorrect key');
+}
+
+async function beginTapeInputTiming(context) {
+  await evaluate(context, `(() => {
+    const shadow = ${gateShadow};
+    const field = shadow.getElementById('antiscroll-typing-input');
+    const samples = [];
+    let start = 0;
+    const capture = event => { if (event.target === field && event.isTrusted) start = performance.now(); };
+    const bubble = event => {
+      if (event.target === field && event.isTrusted) samples.push(performance.now() - start);
+    };
+    shadow.addEventListener('input', capture, true);
+    shadow.addEventListener('input', bubble);
+    field.addEventListener('antiscroll-smoke-stop-timing', () => {
+      shadow.removeEventListener('input', capture, true);
+      shadow.removeEventListener('input', bubble);
+      field.dataset.smokeTiming = JSON.stringify(samples);
+    }, { once: true });
+    return true;
+  })()`);
+}
+
+async function endTapeInputTiming(context) {
+  const raw = await evaluate(context, `(() => {
+    const field = ${challengeInput};
+    field.dispatchEvent(new Event('antiscroll-smoke-stop-timing'));
+    return field.dataset.smokeTiming;
+  })()`);
+  const samples = JSON.parse(raw).sort((a, b) => a - b);
+  assert.ok(samples.length >= 200, 'expected real typing input timing samples');
+  const p95 = samples[Math.ceil(samples.length * .95) - 1];
+  console.log(`PASS tape input timing: ${samples.length} events, p95 ${p95.toFixed(3)} ms, max ${samples.at(-1).toFixed(3)} ms (event handler CPU)`);
+}
+
+async function setViewport(context, viewport) {
+  await command('browsingContext.setViewport', { context, viewport });
+  if (viewport) {
+    await waitForValue(context, `innerWidth === ${viewport.width} && innerHeight === ${viewport.height}`, Boolean,
+      `viewport did not reach ${viewport.width}x${viewport.height}`);
+  }
+}
+
+async function readGateLayout(context) {
+  return JSON.parse(await evaluate(context, `(() => {
+    const shadow = ${gateShadow};
+    const dialog = shadow.querySelector('dialog');
+    const glow = shadow.querySelector('.cursor-glow');
+    const rect = glow.getBoundingClientRect();
+    const dialogRect = dialog.getBoundingClientRect();
+    const layers = Array.from(shadow.querySelectorAll('.particle-globe-layer'));
+    return JSON.stringify({ width: innerWidth, height: innerHeight,
+      scrollWidth: dialog.scrollWidth, clientWidth: dialog.clientWidth,
+      scrollHeight: dialog.scrollHeight, clientHeight: dialog.clientHeight,
+      dialog: { x: dialogRect.x, y: dialogRect.y, width: dialogRect.width, height: dialogRect.height },
+      globe: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, width: rect.width, height: rect.height },
+      layers: layers.map(layer => getComputedStyle(layer).animationPlayState),
+      active: glow.classList.contains('particle-running'),
+      input: shadow.getElementById('antiscroll-typing-input')?.value ?? null,
+    });
+  })()`));
+}
+
+async function assertGateLayout(context, viewport, { challenge = false, centered = false } = {}) {
+  await waitForValue(context, `Array.from(${gateShadow}.querySelectorAll('.particle-globe-layer')).length === 2`, Boolean,
+    'particle layers did not remain available');
+  const layout = await readGateLayout(context);
+  const label = `${viewport.width}x${viewport.height}${challenge ? ' challenge' : ' blocked'}`;
+  assert.equal(layout.width, viewport.width, label);
+  assert.equal(layout.height, viewport.height, label);
+  assert.ok(layout.scrollWidth <= layout.clientWidth + 1, `${label}: horizontal overflow ${JSON.stringify(layout)}`);
+  assert.ok(Math.abs(layout.dialog.x) <= 1 && Math.abs(layout.dialog.y) <= 1 &&
+    Math.abs(layout.dialog.width - viewport.width) <= 1 && Math.abs(layout.dialog.height - viewport.height) <= 1,
+  `${label}: dialog does not fill viewport ${JSON.stringify(layout.dialog)}`);
+  assert.ok(layout.globe.width > 0 && layout.globe.width <= Math.min(viewport.width, viewport.height) + 1 &&
+    Math.abs(layout.globe.width - layout.globe.height) <= 1, `${label}: globe size ${JSON.stringify(layout.globe)}`);
+  assert.ok(layout.globe.x >= -1 && layout.globe.x <= viewport.width + 1 &&
+    layout.globe.y >= -1 && layout.globe.y <= viewport.height + 1, `${label}: globe center outside viewport`);
+  if (centered) assert.ok(Math.abs(layout.globe.x - viewport.width / 2) < 1 &&
+    Math.abs(layout.globe.y - viewport.height / 2) < 1, `${label}: globe was not centered ${JSON.stringify(layout.globe)}`);
+  assert.equal(layout.active, true, `${label}: globe inactive`);
+  assert.deepEqual(layout.layers, ['running', 'running'], `${label}: particle animation paused`);
+  if (['600x720', '1200x360', '960x540'].includes(`${viewport.width}x${viewport.height}`)) {
+    console.log(`LAYOUT ${label}: outer scroll ${layout.scrollWidth}x${layout.scrollHeight}, client ${layout.clientWidth}x${layout.clientHeight}`);
+    assert.ok(layout.scrollHeight <= layout.clientHeight + 1, `${label}: unexpected outer vertical scrolling`);
+  }
+  return layout;
+}
+
+async function assertReachable(context, expression, label) {
+  const result = JSON.parse(await evaluate(context, `(() => {
+    const shadow = ${gateShadow};
+    const target = ${expression};
+    if (!target) return JSON.stringify({ found: false });
+    target.scrollIntoView({ block: 'center', inline: 'nearest' });
+    const rect = target.getBoundingClientRect();
+    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+    const hit = shadow.elementFromPoint(x, y);
+    return JSON.stringify({ found: true, visible: rect.width > 0 && rect.height > 0 &&
+      x >= 0 && y >= 0 && x < innerWidth && y < innerHeight,
+      hit: hit === target || target.contains(hit) });
+  })()`));
+  assert.deepEqual(result, { found: true, visible: true, hit: true }, `${label} is unreachable`);
+}
+
+async function assertPointerFollows(context, viewport, point = {
+  x: Math.round(viewport.width * .2), y: Math.round(viewport.height * .25),
+}) {
+  await evaluate(context, `(() => {
+    const dialog = ${gateShadow}.querySelector('dialog');
+    dialog.dataset.smokePointer = '';
+    dialog.addEventListener('pointermove', event => {
+      dialog.dataset.smokePointer = JSON.stringify({ x: event.clientX, y: event.clientY, trusted: event.isTrusted });
+    }, { once: true });
+    return true;
+  })()`);
+  await command('input.performActions', { context, actions: [{
+    type: 'pointer', id: 'smoke-mouse', parameters: { pointerType: 'mouse' }, actions: [
+      { type: 'pointerMove', ...point, origin: 'viewport', duration: 0 },
+    ],
+  }] });
+  await waitForValue(context, `(() => {
+    const shadow = ${gateShadow};
+    const glow = shadow.querySelector('.cursor-glow').getBoundingClientRect();
+    const event = JSON.parse(shadow.querySelector('dialog').dataset.smokePointer || 'null');
+    return Boolean(event?.trusted && event.x === ${point.x} && event.y === ${point.y} &&
+      Math.abs(glow.x + glow.width / 2 - ${point.x}) < 1 && Math.abs(glow.y + glow.height / 2 - ${point.y}) < 1);
+  })()`, Boolean, `trusted pointer did not move globe in ${viewport.width}x${viewport.height}`);
+}
+
+async function captureViewport(context, name) {
+  if (process.env.ANTISCROLL_VIEWPORT_PREVIEWS !== '1') return;
+  const screenshot = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
+  const destination = path.join(tempRoot, `antiscroll-${name}.png`);
+  await writeFile(destination, Buffer.from(screenshot.data, 'base64'));
+  console.log(`Captured viewport preview: ${destination}`);
+}
+
 async function readFixtureState(context) {
   const value = await evaluate(context, `JSON.stringify({
     hasRoot: Boolean(document.documentElement),
@@ -162,6 +387,9 @@ async function readFixtureState(context) {
     gateCovered: document.documentElement?.getAttribute('data-smoke-covered') ?? null,
     detection: document.documentElement?.getAttribute('data-smoke-detection')
       ? JSON.parse(document.documentElement.getAttribute('data-smoke-detection'))
+      : null,
+    signal: document.documentElement?.getAttribute('data-smoke-signal')
+      ? JSON.parse(document.documentElement.getAttribute('data-smoke-signal'))
       : null,
     nativeRequest: document.documentElement?.getAttribute('data-smoke-native-request')
       ? JSON.parse(document.documentElement.getAttribute('data-smoke-native-request'))
@@ -188,6 +416,8 @@ async function waitForFixture(context, predicate, message, timeoutMs = 5_000) {
 try {
   await mkdir(tempRoot, { recursive: true });
   await mkdir(profilePath, { recursive: true });
+  // Run again with ANTISCROLL_REDUCED_MOTION=0 to check the normal-motion path.
+  await writeFile(path.join(profilePath, 'user.js'), `user_pref("ui.prefersReducedMotion", ${reducedMotion ? 1 : 0});\nuser_pref("privacy.reduceTimerPrecision", false);\n`);
   await mkdir(fixtureExtensionPath, { recursive: true });
 
   function graphPayload(lastActivity) {
@@ -204,6 +434,7 @@ try {
     positive: graphPayload(200),
     delayedPositive: graphPayload(200),
     malformed: '{invalid JSON café',
+    discovery: '{"synthetic":"café"}',
   };
 
   server = createServer((request, response) => {
@@ -229,8 +460,25 @@ try {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       response.write('<!doctype html><html><head><title>Instagram synthetic authorization fixture</title></head>');
       setTimeout(() => {
-        response.end(`<body style="visibility:visible !important;opacity:1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span>Messages</span></a><a href="/explore/">Explore</a></nav><p>Synthetic page</p></main><script>
+        const threadMarkup = url.pathname === '/direct/t/smoke-thread/' ? `<article role="article" aria-labelledby="shared-message-label" tabindex="0"><span id="shared-message-label">Shared post in this conversation</span><a id="shared-media" href="/p/example/">Open shared post</a></article>` : '';
+        const threadScript = url.pathname === '/direct/t/smoke-thread/' ? `document.addEventListener('click', event => {
+          const anchor = event.target.closest('#shared-media');
+          if (!anchor) return;
+          document.documentElement.setAttribute('data-smoke-media-click-trusted', String(event.isTrusted));
+          event.preventDefault();
+          history.pushState({}, '', anchor.href);
+          dispatchEvent(new PopStateEvent('popstate'));
+        });
+        document.addEventListener('antiscroll-smoke-discovery-fetch', async () => {
+          const response = await fetch('/api/graphql?mode=discovery', {
+            method: 'POST', body: new URLSearchParams({ fb_api_req_friendly_name: 'IGDSmokeQuery' })
+          });
+          const bytes = Array.from(new Uint8Array(await response.arrayBuffer()));
+          document.documentElement.setAttribute('data-smoke-discovery-response', JSON.stringify(bytes));
+        });` : '';
+        response.end(`<body style="visibility:visible !important;opacity:1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span data-label>Messages</span><span id="messages-badge"></span></a><a href="/explore/">Explore</a></nav><p>Synthetic page</p>${threadMarkup}</main><script>
           requestAnimationFrame(() => document.documentElement.setAttribute('data-smoke-first-frame', JSON.stringify({bodyVisibility:getComputedStyle(document.body).visibility,bodyOpacity:getComputedStyle(document.body).opacity,gatePresent:Boolean(document.querySelector('#antiscroll-gate'))})));
+          ${threadScript}
         </script></body></html>`);
       }, url.pathname === '/' ? slowBodyMs : 0);
       return;
@@ -242,7 +490,7 @@ try {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     response.write('<!doctype html><html><head><title>AntiScroll local fixture</title></head>');
     setTimeout(() => {
-    response.end(`<body style="visibility: visible !important; opacity: 1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span>Messages</span></a></nav><p>fixture body</p></main><script>
+    response.end(`<body style="visibility: visible !important; opacity: 1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span data-label>Messages</span><span id="messages-badge"></span></a></nav><p>fixture body</p></main><script>
       requestAnimationFrame(() => document.documentElement.setAttribute('data-smoke-first-frame', JSON.stringify({ bodyVisibility: getComputedStyle(document.body).visibility, bodyOpacity: getComputedStyle(document.body).opacity, gatePresent: Boolean(document.querySelector('#antiscroll-gate')), pageVisible: document.documentElement.getAttribute('data-antiscroll-visible') === 'true' })));
       // Run fetch in the page's own script rather than a BiDi evaluation realm.
       document.addEventListener('antiscroll-smoke-fetch', async event => {
@@ -283,7 +531,7 @@ try {
     content_scripts: [{
       matches: [`http://127.0.0.1/*`],
       css: gateContentScript.css,
-      js: ['content/gate.js', 'content/detection.js', 'shared/observation.js', 'content/observation-session.js', 'content/smoke-bridge.js'],
+      js: ['content/glow.js', 'content/gate.js', 'content/detection.js', 'shared/observation.js', 'content/observation-session.js', 'content/smoke-bridge.js'],
       css_origin: gateContentScript.css_origin,
       all_frames: false,
       run_at: gateContentScript.run_at,
@@ -294,7 +542,7 @@ try {
   await mkdir(path.join(fixtureExtensionPath, 'shared'), { recursive: true });
   await writeFile(path.join(fixtureExtensionPath, 'manifest.json'), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
   for (const file of [
-    'content/gate.js', 'content/detection.js', 'content/styles.css', 'content/observation-session.js',
+    'content/glow.js', 'content/gate.js', 'content/detection.js', 'content/styles.css', 'content/observation-session.js',
     'shared/observation.js', 'shared/unread.js', 'background.js',
   ]) {
     await cp(path.join(repoRoot, file), path.join(fixtureExtensionPath, file));
@@ -322,6 +570,23 @@ try {
     if (message?.type === 'antiscroll-smoke-request-info') return Promise.resolve(latestRequest);
   });\n`);
   await writeFile(path.join(fixtureExtensionPath, 'content', 'smoke-bridge.js'), `(() => {
+  // Capture only timing for the real isolated-world animation callback. GPU
+  // composition and display presentation are outside these CPU measurements.
+  const nativeFrame = requestAnimationFrame.bind(window);
+  let frameTimings = null;
+  globalThis.requestAnimationFrame = callback => nativeFrame(timestamp => {
+    if (!frameTimings) return callback(timestamp);
+    const start = performance.now();
+    callback(timestamp);
+    frameTimings.push(performance.now() - start);
+  });
+  document.addEventListener('antiscroll-smoke-globe-timing', event => {
+    if (event.detail === 'start') frameTimings = [];
+    if (event.detail === 'stop') {
+      document.documentElement.setAttribute('data-smoke-globe-timings', JSON.stringify(frameTimings));
+      frameTimings = null;
+    }
+  });
   document.addEventListener('antiscroll-smoke-command', event => {
     if (event.detail === 'cover') globalThis.AntiScrollGate.cover('Smoke check');
     if (event.detail === 'reveal') globalThis.AntiScrollGate.reveal();
@@ -337,6 +602,47 @@ try {
   });
 })();\n`);
 
+  // Install the real observer once, then exercise a loopback-only copy of
+  // its manifest and request listener. No Instagram request or profile is used.
+  async function createMediaObserverFixture() {
+    const source = path.join(repoRoot, '.live-media-diagnostic');
+    await cp(source, mediaObserverPath, { recursive: true });
+    const observerManifest = JSON.parse(await readFile(path.join(source, 'manifest.json'), 'utf8'));
+    observerManifest.browser_specific_settings.gecko.id = `antiscroll-media-smoke-${process.pid}@local`;
+    observerManifest.permissions = [
+      'http://127.0.0.1/*',
+      ...(observerManifest.permissions ?? []).filter(permission => !permission.startsWith('https://')),
+    ];
+    observerManifest.content_scripts[0].matches = ['http://127.0.0.1/*'];
+    observerManifest.content_scripts[0].js.push('smoke-media-bridge.js');
+    await writeFile(path.join(mediaObserverPath, 'manifest.json'), JSON.stringify(observerManifest));
+    const discoveryPath = path.join(mediaObserverPath, 'native-discovery.js');
+    const discovery = await readFile(discoveryPath, 'utf8');
+    const fixtureDiscovery = discovery
+      .replace('new Set(["https://www.instagram.com", "https://instagram.com"])',
+        `new Set(["http://127.0.0.1:${fixturePort}"])`)
+      .replace('["https://www.instagram.com/api/graphql*", "https://instagram.com/api/graphql*"]',
+        '["http://127.0.0.1/api/graphql*"]');
+    assert.notEqual(fixtureDiscovery, discovery, 'observer loopback allowlist must be adapted');
+    assert.doesNotMatch(fixtureDiscovery, /https:\/\/(?:www\.)?instagram\.com/);
+    await writeFile(discoveryPath, fixtureDiscovery);
+    const backgroundPath = path.join(mediaObserverPath, 'background.js');
+    const background = await readFile(backgroundPath, 'utf8');
+    const fixtureBackground = background.replace(
+      'sender.url === browser.runtime.getURL("events.html")',
+      `sender.frameId === 0 && sender.url?.startsWith("http://127.0.0.1:${fixturePort}/direct/")`,
+    );
+    assert.notEqual(fixtureBackground, background, 'observer read bridge must be adapted');
+    await writeFile(backgroundPath, fixtureBackground);
+    await writeFile(path.join(mediaObserverPath, 'smoke-media-bridge.js'), `(() => {
+      document.addEventListener('antiscroll-smoke-discovery-read', async () => {
+        const result = await browser.runtime.sendMessage({ type: 'read-events' });
+        document.documentElement.setAttribute('data-smoke-discovery', JSON.stringify(result.discovery));
+      });
+    })();`);
+    return { id: observerManifest.browser_specific_settings.gecko.id };
+  }
+
   async function createAuthorizationFixture() {
     const origin = `http://127.0.0.1:${fixturePort}`;
     const authorizationManifest = structuredClone(manifest);
@@ -350,8 +656,9 @@ try {
     authorizationManifest.content_scripts[0].exclude_matches = ['http://127.0.0.1/bootstrap'];
     authorizationManifest.content_scripts[0].js.push('content/smoke-read-authorization.js');
     authorizationManifest.background.scripts.push('smoke-options-background.js');
-    // A separate bootstrap page exposes only the options URL. The actual
-    // options page is then used to configure short, supported durations.
+    // A separate bootstrap page observes fixture-only options test results.
+    // Exercise the actual extension options form from its own page script,
+    // because BiDi does not evaluate moz-extension pages in this Zen version.
     authorizationManifest.content_scripts.push({
       matches: ['http://127.0.0.1/bootstrap'], js: ['content/smoke-bootstrap.js'],
       run_at: 'document_idle', all_frames: false,
@@ -361,7 +668,43 @@ try {
       await mkdir(path.dirname(path.join(authorizationExtensionPath, file)), { recursive: true });
       await cp(path.join(repoRoot, file), path.join(authorizationExtensionPath, file));
     }
+    await cp(path.join(repoRoot, 'assets'), path.join(authorizationExtensionPath, 'assets'), { recursive: true });
     await cp(path.join(repoRoot, 'options'), path.join(authorizationExtensionPath, 'options'), { recursive: true });
+    const optionsPath = path.join(authorizationExtensionPath, 'options', 'index.html');
+    const optionsHtml = await readFile(optionsPath, 'utf8');
+    await writeFile(optionsPath, optionsHtml.replace('</head>', '<script defer src="smoke-options.js"></script>\n</head>'));
+    await writeFile(path.join(authorizationExtensionPath, 'options', 'smoke-options.js'), `(() => {
+      const byId = id => document.getElementById(id);
+      const wait = async predicate => {
+        const deadline = Date.now() + 5000;
+        while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+        if (!predicate()) throw new Error('options form did not reach its expected state');
+      };
+      const expect = (condition, message) => { if (!condition) throw new Error(message); };
+      async function run() {
+        await wait(() => !byId('controls').disabled);
+        const values = ['graceSeconds', 'waitSeconds', 'browseSeconds'].map(id => Number(byId(id).value));
+        if (sessionStorage.getItem('smoke-options-stage') === 'reload') {
+          expect(JSON.stringify(values) === '[12,4,4]' && byId('wordCount').value === '10', 'saved settings were not reloaded');
+          await browser.storage.local.set({ smokeOptions: { passed: true } });
+          return;
+        }
+        expect(JSON.stringify(values) === '[180,30,300]' && byId('wordCount').value === '15' && !byId('diagnostics').checked, 'wrong default options');
+        expect(JSON.stringify(Array.from(byId('wordCount').options, option => Number(option.value))) === '[10,15,25,50,100]', 'wrong word counts');
+        byId('graceSeconds').value = '0';
+        byId('settings').requestSubmit();
+        expect(byId('graceSeconds').getAttribute('aria-invalid') === 'true', 'invalid duration accepted');
+        byId('graceSeconds').value = '12';
+        byId('waitSeconds').value = '4';
+        byId('browseSeconds').value = '4';
+        byId('wordCount').value = '10';
+        byId('settings').requestSubmit();
+        await wait(() => byId('status').textContent === 'Settings saved.');
+        sessionStorage.setItem('smoke-options-stage', 'reload');
+        location.reload();
+      }
+      run().catch(error => browser.storage.local.set({ smokeOptions: { passed: false, error: error.message } }));
+    })();\n`);
     await writeFile(path.join(authorizationExtensionPath, 'shared/graphql.js'), fixtureGraphSource);
     const routeSource = await readFile(path.join(repoRoot, 'shared/routes.js'), 'utf8');
     const fixtureRouteSource = routeSource.replace(/"https:\/\/www\.instagram\.com",\s*"https:\/\/instagram\.com",/, `"${origin}",`);
@@ -375,18 +718,39 @@ try {
     assert.notEqual(fixtureAuthorizationSource, authorizationSource, 'authorization origin must be adapted');
     assert.doesNotMatch(fixtureAuthorizationSource, /(?:www\.)?instagram\.com/);
     await writeFile(path.join(authorizationExtensionPath, 'authorization.js'), fixtureAuthorizationSource);
-    await writeFile(path.join(authorizationExtensionPath, 'smoke-options-background.js'), `browser.runtime.onMessage.addListener(message => {
+    await writeFile(path.join(authorizationExtensionPath, 'smoke-options-background.js'), `browser.runtime.onMessage.addListener((message, sender) => {
       if (message?.type === 'antiscroll-smoke-open-options') return browser.runtime.openOptionsPage();
+      if (message?.type === 'antiscroll-smoke-tab-context') return Promise.resolve({
+        cookieStoreId: sender.tab?.cookieStoreId ?? null,
+        incognito: sender.tab?.incognito === true,
+      });
     });\n`);
     await writeFile(path.join(authorizationExtensionPath, 'content/smoke-bootstrap.js'), `document.documentElement.setAttribute('data-smoke-options', browser.runtime.getURL('options/index.html'));
+      const expose = result => document.documentElement.setAttribute('data-smoke-options-result', JSON.stringify(result ?? null));
+      browser.storage.local.get('smokeOptions').then(result => expose(result.smokeOptions));
+      browser.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.smokeOptions) expose(changes.smokeOptions.newValue); });
       document.addEventListener('antiscroll-smoke-open-options', () => browser.runtime.sendMessage({type:'antiscroll-smoke-open-options'}).catch(error => document.documentElement.setAttribute('data-smoke-options-error', String(error))));\n`);
     await writeFile(path.join(authorizationExtensionPath, 'content/smoke-read-authorization.js'), `(() => {
       function expose(value) {
         document.documentElement?.setAttribute('data-smoke-authorization', JSON.stringify(value ?? null));
       }
-      browser.storage.local.get('authorization').then(result => expose(result.authorization));
-      browser.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local' && changes.authorization) expose(changes.authorization.newValue);
+      document.addEventListener('antiscroll-smoke-word-count', async event => {
+        const { settings } = await browser.storage.local.get('settings');
+        await browser.storage.local.set({ settings: { ...settings, wordCount: Number(event.detail) } });
+        document.documentElement.setAttribute('data-smoke-word-count', String(event.detail));
+      });
+      globalThis.AntiScrollUnreadSession.subscribe(({ kind, count, titleCount }) => {
+        document.documentElement?.setAttribute('data-smoke-signal', JSON.stringify({ kind, count, titleCount }));
+      });
+      browser.runtime.sendMessage({type:'antiscroll-smoke-tab-context'}).then(async context => {
+        document.documentElement?.setAttribute('data-smoke-tab-context', JSON.stringify(context));
+        const key = (context.incognito ? 'private:' : 'regular:') + context.cookieStoreId;
+        const showContext = contexts => expose(contexts?.[key]);
+        browser.storage.onChanged.addListener((changes, area) => {
+          if (area === 'local' && changes.authorizationContexts) showContext(changes.authorizationContexts.newValue);
+        });
+        const result = await browser.storage.local.get('authorizationContexts');
+        showContext(result.authorizationContexts);
       });
     })();\n`);
     await writeFile(path.join(authorizationExtensionPath, 'manifest.json'), `${JSON.stringify(authorizationManifest, null, 2)}\n`);
@@ -424,6 +788,14 @@ try {
   });
   assert.equal(productionInstall.extension, manifest.browser_specific_settings.gecko.id);
 
+  // Verify the actual temporary observer manifest is accepted unchanged.
+  const observerManifest = JSON.parse(await readFile(path.join(repoRoot, '.live-media-diagnostic', 'manifest.json'), 'utf8'));
+  const observerInstall = await command('webExtension.install', {
+    extensionData: { type: 'path', path: path.join(repoRoot, '.live-media-diagnostic') },
+  });
+  assert.equal(observerInstall.extension, observerManifest.browser_specific_settings.gecko.id);
+  await command('webExtension.uninstall', { extension: observerInstall.extension });
+
   // Test the document-start gate on a loopback-only manifest copy and fixture.
   const fixtureInstall = await command('webExtension.install', {
     extensionData: { type: 'path', path: fixtureExtensionPath },
@@ -458,6 +830,75 @@ try {
   assert.equal(hydratedState.leaveLabel, 'Leave Instagram');
   assert.equal(hydratedState.gateDisplay, 'grid');
   console.log(`PASS first body: body inert and hidden (${bodyObservedMs} ms from navigate command; ${slowBodyMs} ms server delay)`);
+
+  const theme = JSON.parse(await evaluate(context, `(() => {
+    const host = document.getElementById('antiscroll-gate');
+    const shadow = host.shadowRoot;
+    const dialog = shadow.querySelector('dialog');
+    const glow = shadow.querySelector('.cursor-glow');
+    return JSON.stringify({ root: getComputedStyle(document.documentElement).backgroundColor,
+      dialog: getComputedStyle(dialog).backgroundColor,
+      accent: getComputedStyle(shadow.querySelector('.brand')).color,
+      gradient: getComputedStyle(glow).backgroundImage,
+      hitTesting: getComputedStyle(glow.parentElement).pointerEvents,
+      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches });
+  })()`));
+  assert.equal(theme.root, 'rgb(0, 0, 0)');
+  assert.equal(theme.dialog, 'rgb(0, 0, 0)');
+  assert.equal(theme.accent, 'rgb(240, 211, 201)');
+  assert.match(theme.gradient, /radial-gradient/);
+  assert.equal(theme.hitTesting, 'none');
+  assert.equal(theme.reducedMotion, reducedMotion, 'fixture motion preference');
+  await command('browsingContext.activate', { context });
+  const particleLayersExpression = "document.querySelector('#antiscroll-gate').shadowRoot.querySelectorAll('.particle-globe-layer')";
+  await waitForValue(context, `${particleLayersExpression}.length`, value => value === 2, 'particle textures did not rasterize');
+  const readParticleStyle = `JSON.stringify(Array.from(${particleLayersExpression}, layer => ({
+    transform: getComputedStyle(layer).transform, state: getComputedStyle(layer).animationPlayState,
+    width: layer.width, height: layer.height,
+  })))`;
+  const firstRotations = JSON.parse(await evaluate(context, readParticleStyle));
+  await delay(150);
+  const nextRotations = JSON.parse(await evaluate(context, readParticleStyle));
+  for (let i = 0; i < 2; i++) {
+    assert.equal(nextRotations[i].state, 'running');
+    assert.equal(nextRotations[i].width, 640);
+    assert.equal(nextRotations[i].height, 640);
+    assert.notEqual(nextRotations[i].transform, firstRotations[i].transform, 'each particle layer rotates');
+  }
+  assert.notEqual(nextRotations[0].transform, nextRotations[1].transform, 'layers move independently');
+  await evaluate(context, `(() => {
+    const dialog = document.querySelector('#antiscroll-gate').shadowRoot.querySelector('dialog');
+    dialog.addEventListener('pointermove', event => {
+      dialog.dataset.smokePointer = JSON.stringify({ x: event.clientX, y: event.clientY, trusted: event.isTrusted });
+    }, { once: true });
+    document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-timing', { detail: 'start' }));
+    return true;
+  })()`);
+  await command('input.performActions', { context, actions: [{
+    type: 'pointer', id: 'smoke-mouse', parameters: { pointerType: 'mouse' }, actions: [
+      { type: 'pointerMove', x: 40, y: 100, origin: 'viewport', duration: 0 },
+    ],
+  }] });
+  await waitForValue(context, `(() => {
+    const shadow = document.querySelector('#antiscroll-gate').shadowRoot;
+    const glow = shadow.querySelector('.cursor-glow');
+    const rect = glow.getBoundingClientRect();
+    return JSON.stringify({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2,
+      transform: glow.style.transform, hidden: document.hidden,
+      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      pointer: JSON.parse(shadow.querySelector('dialog').dataset.smokePointer || 'null') });
+  })()`, value => {
+    const state = JSON.parse(value);
+    return state.pointer?.trusted && Math.abs(state.x - 40) < 1 && Math.abs(state.y - 100) < 1;
+  }, 'cursor glow did not follow the real pointer');
+  const timings = JSON.parse(await evaluate(context, `(() => {
+    document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-timing', { detail: 'stop' }));
+    return document.documentElement.getAttribute('data-smoke-globe-timings');
+  })()`));
+  assert.ok(timings.length > 5, 'pointer animation callback samples were captured');
+  timings.sort((a, b) => a - b);
+  const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
+  console.log(`PASS particle globe: two rotating textures, real cursor tracking and ${timings.length} animation callback samples (p95 ${p95.toFixed(3)} ms, max ${timings.at(-1).toFixed(3)} ms CPU)`);
 
   const initialDetection = await waitForFixture(context, state => state.detection?.kind === 'unknown', 'initial empty badge was not unknown');
   assert.equal(initialDetection.detection.count, null);
@@ -496,10 +937,15 @@ try {
   }
   await fetchGraph('malformed');
   console.log('PASS native response pass-through: valid and malformed streamed responses retained exact bytes');
-  await evaluate(context, `document.querySelector('#messages span').textContent = '9+'; true`);
+  await evaluate(context, `document.querySelector('#messages-badge').textContent = '9+'; true`);
   const positiveBadge = await waitForFixture(context, state => state.detection?.kind === 'positive', 'positive badge was not observed');
   assert.equal(positiveBadge.detection.count, 9);
-  await evaluate(context, `document.querySelector('#messages span').textContent = 'Messages'; true`);
+  await evaluate(context, `document.querySelector('#messages-badge').textContent = 'Messages'; true`);
+  const unsupportedBadge = await waitForFixture(context, state => state.detection?.kind === 'unknown', 'unsupported text in badge did not invalidate readiness');
+  assert.equal(unsupportedBadge.detection.count, null);
+  await evaluate(context, `document.querySelector('#messages-badge').textContent = '1'; true`);
+  await waitForFixture(context, state => state.detection?.kind === 'positive', 'badge did not reestablish positive after unsupported text');
+  await evaluate(context, `document.querySelector('#messages-badge').remove(); true`);
   const readBadge = await waitForFixture(context, state => state.detection?.kind === 'zero', 'badge removal did not establish zero');
   assert.equal(readBadge.detection.count, 0);
   await fetchGraph('delayedPositive');
@@ -510,14 +956,16 @@ try {
   assert.equal(afterLateNative.detection.kind, 'zero', 'native positive must not override an initialized zero badge');
   assert.equal(afterLateNative.detection.sequence, readBadge.detection.sequence);
   console.log('PASS evidence ordering: initialized zero badge outranked a later native positive response');
-  await evaluate(context, `document.querySelector('#messages').replaceWith(Object.assign(document.createElement('a'), { id: 'messages-replacement', href: '/direct/inbox/', innerHTML: '<span>Messages</span>' })); true`);
+  await evaluate(context, `document.querySelector('#messages').replaceWith(Object.assign(document.createElement('a'), { id: 'messages-replacement', href: '/direct/inbox/', innerHTML: '<span data-label>Messages</span><span></span>' })); true`);
   const replacedBadge = await waitForFixture(context, state => state.detection?.kind === 'unknown', 'replacement badge did not invalidate readiness');
   assert.equal(replacedBadge.detection.count, null);
-  console.log(`PASS DOM detector: empty/title-only unknown, 9+ positive, same-anchor removal zero, replacement unknown (positive decision latency ${positiveBadge.detection.decisionLatencyMs.toFixed(2)} ms)`);
+  console.log(`PASS DOM detector: empty/title-only unknown, 9+ positive, unsupported badge text unknown, reinitialized badge removal zero, replacement unknown (positive decision latency ${positiveBadge.detection.decisionLatencyMs.toFixed(2)} ms)`);
 
   await evaluate(context, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-command', { detail: 'reveal' })); true`);
   const revealedState = await waitForFixture(context, state => state.gateCovered === 'false', 'gate did not reveal');
   assert.equal(revealedState.bodyInert, false);
+  assert.equal(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.cursor-glow').style.transform"), '', 'revealing Instagram resets the glow');
+  assert.equal(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.cursor-glow').classList.contains('particle-running')"), false, 'globe rotation stops on reveal');
   assert.equal(revealedState.bodyVisibility, 'visible');
   assert.equal(revealedState.draft, 'saved locally');
   console.log('PASS reveal: page unfrozen and draft preserved');
@@ -535,6 +983,43 @@ try {
   assert.equal(focusRestored.activeElement, 'draft');
   assert.equal(focusRestored.draft, 'edited draft');
   console.log('PASS re-reveal: prior draft focus restored');
+
+  await evaluate(context, `(() => {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'native-modal';
+    dialog.innerHTML = '<label>Modal draft <input id="modal-draft" value="draft in native modal"></label>';
+    document.body.append(dialog);
+    dialog.showModal();
+    document.getElementById('modal-draft').focus();
+    document.dispatchEvent(new CustomEvent('antiscroll-smoke-command', { detail: 'cover' }));
+    return true;
+  })()`);
+  const coveredModal = await waitForFixture(context, state => state.gateCovered === 'true', 'cover did not complete with a native modal open');
+  assert.equal(coveredModal.activeElement, 'antiscroll-gate', 'the gate must get focus even when native modal UI makes the document inert');
+  assert.equal(await evaluate(context, "document.getElementById('native-modal').matches(':modal')"), true, 'cover preserves the native dialog');
+  assert.equal(await evaluate(context, "getComputedStyle(document.getElementById('native-modal')).visibility"), 'hidden');
+  await evaluate(context, `(() => {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'late-native-modal';
+    dialog.innerHTML = '<button autofocus>Native button</button>';
+    document.body.append(dialog);
+    dialog.showModal();
+    return true;
+  })()`);
+  await waitForFixture(context, state => state.activeElement === 'antiscroll-gate', 'a native dialog opened during cover took focus away from the gate');
+  assert.equal(await evaluate(context, "getComputedStyle(document.getElementById('late-native-modal')).visibility"), 'hidden');
+  await typeText(context, '\uE004'); // Tab moves from the gate heading to its Leave button.
+  assert.equal(await evaluate(context, "document.getElementById('antiscroll-gate').shadowRoot.activeElement?.textContent"), 'Leave Instagram');
+  await typeText(context, '\uE00C'); // Escape must not dismiss the access gate.
+  assert.equal(await evaluate(context, "document.getElementById('antiscroll-gate').shadowRoot.querySelector('dialog').matches(':modal')"), true);
+  assert.equal(await evaluate(context, "document.getElementById('late-native-modal').matches(':modal')"), true);
+  await evaluate(context, "document.getElementById('late-native-modal').close(); document.getElementById('late-native-modal').remove(); true");
+  await evaluate(context, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-command', { detail: 'reveal' })); true`);
+  const revealedModal = await waitForFixture(context, state => state.gateCovered === 'false', 'reveal did not complete with a native modal open');
+  assert.equal(revealedModal.activeElement, 'modal-draft');
+  assert.equal(await evaluate(context, "document.getElementById('modal-draft').value"), 'draft in native modal');
+  await evaluate(context, "document.getElementById('native-modal').close(); document.getElementById('native-modal').remove(); true");
+  console.log('PASS native modal: gate remains keyboard accessible above existing and later dialogs, resists Escape dismissal, and restores the native modal draft');
 
   await evaluate(context, `(() => { const replacement = document.implementation.createHTMLDocument('replacement').documentElement; document.documentElement.replaceWith(replacement); return true; })()`);
   const replacedRoot = await waitForFixture(context, state => state.gateDirectChild && state.bodyInert, 'gate did not recover a replaced document root');
@@ -564,6 +1049,44 @@ try {
   // Its only adaptations are loopback origin allowlists and read-only probes.
   await command('browsingContext.close', { context });
   await command('webExtension.uninstall', { extension: fixtureInstall.extension });
+  const mediaFixture = await createMediaObserverFixture();
+  const mediaInstall = await command('webExtension.install', {
+    extensionData: { type: 'path', path: mediaObserverPath },
+  });
+  assert.equal(mediaInstall.extension, mediaFixture.id);
+  const { context: mediaContext } = await command('browsingContext.create', { type: 'tab' });
+  await command('browsingContext.navigate', {
+    context: mediaContext, url: `http://127.0.0.1:${fixturePort}/direct/t/smoke-thread/`, wait: 'complete',
+  });
+  await evaluate(mediaContext, "document.dispatchEvent(new Event('antiscroll-smoke-discovery-fetch')); true");
+  const discoveryBytes = JSON.parse(await waitForValue(mediaContext,
+    "document.documentElement.getAttribute('data-smoke-discovery-response')", Boolean,
+    'synthetic discovery response was not received'));
+  assert.deepEqual(Buffer.from(discoveryBytes), Buffer.from(graphBodies.discovery), 'discovery response bytes remained unchanged');
+  const readDiscovery = async () => {
+    await evaluate(mediaContext, "document.dispatchEvent(new Event('antiscroll-smoke-discovery-read')); true");
+    return JSON.parse(await waitForValue(mediaContext,
+      "document.documentElement.getAttribute('data-smoke-discovery')", Boolean, 'observer discovery summary was not returned'));
+  };
+  let discovery = await readDiscovery();
+  if (nativeDocumentSupported) {
+    const deadline = Date.now() + 5000;
+    while (!discovery.summaries.some(item => item.operation === 'IGDSmokeQuery') && Date.now() < deadline) {
+      await delay(50);
+      // Clear the prior read so waitForValue waits for the new response.
+      await evaluate(mediaContext, "document.documentElement.removeAttribute('data-smoke-discovery'); true");
+      discovery = await readDiscovery();
+    }
+    const summary = discovery.summaries.find(item => item.operation === 'IGDSmokeQuery');
+    assert.ok(summary, 'native request discovery did not observe the synthetic operation');
+    assert.equal(summary.route, 'thread');
+    assert.equal(summary.count, 1);
+  } else {
+    assert.equal(discovery.summaries.length, 0, 'missing native document metadata must not produce a discovery');
+  }
+  console.log(`PASS media observer: actual manifest installed, synthetic response unchanged, discovery ${nativeDocumentSupported ? 'observed' : 'skipped without native document metadata'}`);
+  await command('browsingContext.close', { context: mediaContext });
+  await command('webExtension.uninstall', { extension: mediaInstall.extension });
   const { origin, extensionId } = await createAuthorizationFixture();
   const authorizationInstall = await command('webExtension.install', {
     extensionData: { type: 'path', path: authorizationExtensionPath },
@@ -585,22 +1108,8 @@ try {
     if (!optionsContext) await delay(50);
   }
   assert.ok(optionsContext, 'extension options tab opened');
-  await waitForValue(optionsContext, "!document.getElementById('controls')?.disabled", Boolean, 'options page did not load settings');
-  const defaults = JSON.parse(await evaluate(optionsContext, `JSON.stringify({
-    durations: ['graceSeconds','waitSeconds','browseSeconds'].map(id => Number(document.getElementById(id).value)),
-    wordCount: Number(document.getElementById('wordCount').value),
-    wordCounts: Array.from(document.getElementById('wordCount').options, option => Number(option.value)),
-    diagnostics: document.getElementById('diagnostics').checked,
-  })`));
-  assert.deepEqual(defaults, { durations: [180, 30, 300], wordCount: 15, wordCounts: [10,15,25,50,100], diagnostics: false });
-  await evaluate(optionsContext, `document.getElementById('graceSeconds').value = 0; document.getElementById('settings').requestSubmit(); true`);
-  await waitForValue(optionsContext, "document.getElementById('graceSeconds').getAttribute('aria-invalid')", value => value === 'true', 'invalid option was not rejected');
-  await evaluate(optionsContext, `document.getElementById('graceSeconds').value = 12; document.getElementById('waitSeconds').value = 4;
-    document.getElementById('wordCount').value = '10'; document.getElementById('browseSeconds').value = 4;
-    document.getElementById('settings').requestSubmit(); true`);
-  await waitForValue(optionsContext, "document.getElementById('status').textContent", value => value === 'Settings saved.', 'valid settings did not save');
-  await command('browsingContext.reload', { context: optionsContext, wait: 'complete' });
-  await waitForValue(optionsContext, "!document.getElementById('controls')?.disabled && document.getElementById('graceSeconds').value === '12' && document.getElementById('wordCount').value === '10'", Boolean, 'saved settings were not reloaded');
+  const optionsResult = JSON.parse(await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-options-result')", value => Boolean(value && value !== 'null'), 'options page did not report results', 10_000));
+  assert.equal(optionsResult.passed, true, optionsResult.error);
   await command('browsingContext.close', { context: optionsContext });
   console.log('PASS options: defaults, five word counts, invalid duration, saved settings persisted through reload');
 
@@ -628,10 +1137,28 @@ try {
 
   await evaluate(primary, "history.pushState({},'', '/explore/'); true");
   await waitForAuthorization(primary, state => state.path === '/explore/' && !state.visible && state.bodyInert, 'DM access exposed forbidden SPA route');
-  await evaluate(primary, "history.pushState({},'', '/direct/t/smoke-thread/'); true");
+  await navigateTo(primary, '/direct/t/smoke-thread/');
   await waitForAuthorization(primary, state => state.path === '/direct/t/smoke-thread/' && state.visible && !state.bodyInert, 'DM thread route did not reveal');
   await evaluate(primary, "document.getElementById('draft').value = 'pending draft'; true");
-  console.log('PASS temporary DM session: shared absolute deadline survived second tab and reload, forbidden SPA route covered, thread route revealed');
+  assert.equal(await evaluate(primary, "Boolean(document.querySelector(\"[role='article'][aria-labelledby][tabindex] #shared-media\"))"), true, 'thread fixture exposes shared media inside the semantic article');
+  await clickElement(primary, "document.querySelector(\"[role='article'][aria-labelledby][tabindex] #shared-media\")");
+  await waitForAuthorization(primary, state => state.path === '/p/example/' && state.visible && !state.bodyInert, 'trusted media link in a DM article did not open its shared post');
+  assert.equal(await evaluate(primary, "document.documentElement.getAttribute('data-smoke-media-click-trusted')"), 'true', 'shared media navigation came from a trusted WebDriver click');
+  await evaluate(primary, "history.pushState({},'', '/direct/t/other-fixture/'); dispatchEvent(new PopStateEvent('popstate')); history.pushState({},'', '/p/example/'); dispatchEvent(new PopStateEvent('popstate')); true");
+  await waitForAuthorization(primary, state => state.path === '/p/example/' && !state.visible && state.bodyInert, 'navigation away from a shared viewer did not revoke exact-media access');
+  await evaluate(primary, "history.pushState({},'', '/direct/t/smoke-thread/'); dispatchEvent(new PopStateEvent('popstate')); true");
+  await waitForAuthorization(primary, state => state.path === '/direct/t/smoke-thread/' && state.visible && !state.bodyInert, 'original conversation was not accessible after stale media grant rejection');
+  await clickElement(primary, "document.querySelector(\"[role='article'][aria-labelledby][tabindex] #shared-media\")");
+  await waitForAuthorization(primary, state => state.path === '/p/example/' && state.visible && !state.bodyInert, 'a new trusted DM click did not authorize the shared viewer');
+  await evaluate(primary, "history.pushState({},'', '/explore/'); dispatchEvent(new PopStateEvent('popstate')); true");
+  const returnedToThread = await waitForAuthorization(primary, state => state.path === '/direct/t/smoke-thread/' && state.visible && !state.bodyInert, 'unrelated route from shared media did not return to the originating conversation');
+  assert.equal(returnedToThread.path, '/direct/t/smoke-thread/');
+  await evaluate(primary, "history.pushState({},'', '/explore/'); true");
+  await waitForAuthorization(primary, state => state.path === '/explore/' && !state.visible && state.bodyInert, 'unrelated Explore route remained gated after returning from shared media');
+  await evaluate(primary, "history.pushState({},'', '/direct/t/smoke-thread/'); true");
+  await waitForAuthorization(primary, state => state.path === '/direct/t/smoke-thread/' && state.visible && !state.bodyInert, 'conversation did not recover after unrelated-route gating');
+  await evaluate(primary, "document.getElementById('draft').value = 'pending draft'; true");
+  console.log('PASS temporary DM session: shared absolute deadline survived second tab and reload; trusted media click opened the shared post, stale media access was revoked, unrelated navigation returned to and preserved the conversation, and direct Explore stayed gated');
 
   const expiryTimeout = Math.max(5000, fallbackDeadline - Date.now() + 5000);
   const expired = await waitForAuthorization(primary, state => state.stored?.dmMode === 'BLOCKED' && !state.visible && state.bodyInert, 'temporary deadline did not cover first tab', expiryTimeout);
@@ -642,45 +1169,238 @@ try {
   assert.equal(afterExpiryReload.stored.dmDeadline, null);
   console.log('PASS temporary expiry covered both tabs, preserved draft, and reload did not restart fallback');
 
+  assert.equal(await evaluate(primary, "document.querySelector('#messages-badge')?.textContent.trim() ?? ''"), '');
+  const initialNotificationCheck = await waitForFixture(primary,
+    state => state.signal?.kind === 'unknown' && state.signal.titleCount === null,
+    'authorization bridge did not expose the current empty-title unknown observation');
+  assert.equal(initialNotificationCheck.signal.count, null);
+  await evaluate(primary, "document.title = '(7) Instagram'; true");
+  const notificationOnly = await waitForFixture(primary,
+    state => state.signal?.titleCount === 7 && state.signal.kind === 'unknown',
+    'generic notification title was not observed as non-DM evidence');
+  assert.equal(notificationOnly.signal.count, null);
+  await delay(100);
+  const afterNotificationOnly = await readAuthorization(primary);
+  assert.equal(afterNotificationOnly.visible, false, 'generic notification count must not reveal the blocked page');
+  assert.equal(afterNotificationOnly.bodyInert, true);
+  assert.equal(afterNotificationOnly.stored.dmMode, 'BLOCKED', 'generic notification count must not grant DM grace or unread access');
+  assert.equal(afterNotificationOnly.stored.dmDeadline, null);
+  assert.equal(afterNotificationOnly.stored.fullDeadline, null, 'generic notification count must not grant FULL access');
+  await evaluate(primary, "document.title = 'Instagram'; true");
+  await waitForFixture(primary, state => state.signal?.titleCount === null && state.signal.kind === 'unknown',
+    'title did not return to the empty-badge unknown state before the legitimate badge control');
+  console.log('PASS integrated notification-only control: generic title count stayed unknown and BLOCKED with no DM or FULL deadline');
+
+  const defaultContext = await waitForAuthorization(primary, state => state.tabContext?.cookieStoreId, 'regular tab sender did not expose cookie-store metadata');
+  assert.equal(defaultContext.tabContext.incognito, false);
+  const { userContext } = await command('browser.createUserContext');
+  const { context: isolated } = await command('browsingContext.create', { type: 'tab', userContext });
+  await navigateTo(isolated, '/direct/inbox/');
+  const isolatedTemporary = await waitForAuthorization(isolated, state => state.tabContext?.cookieStoreId && state.visible && state.stored?.dmMode === 'TEMP_DM', 'isolated cookie store did not establish its own temporary session', 8_000);
+  assert.notEqual(isolatedTemporary.tabContext.cookieStoreId, defaultContext.tabContext.cookieStoreId);
+  assert.ok(isolatedTemporary.stored.dmDeadline > fallbackDeadline);
+  assert.equal((await readAuthorization(primary)).stored.dmMode, 'BLOCKED');
+  await evaluate(isolated, "history.pushState({},'', '/explore/'); true");
+  await waitForAuthorization(isolated, state => state.path === '/explore/' && !state.visible, 'isolated DM-only session exposed Explore');
+  console.log('PASS Firefox cookie-store metadata is exposed without cookies permission; independent context has its own bounded fallback');
+
   await command('browsingContext.activate', { context: primary });
-  const reliableStartedAt = performance.now();
-  await evaluate(primary, "document.querySelector('#messages span').textContent='1'; true");
+  await evaluate(primary, `(() => {
+    const root = document.documentElement;
+    const started = performance.now();
+    const observer = new MutationObserver(() => {
+      if (root.getAttribute('data-antiscroll-visible') !== 'true') return;
+      root.setAttribute('data-smoke-reveal-ms', String(performance.now() - started));
+      observer.disconnect();
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ['data-antiscroll-visible'] });
+    document.querySelector('#messages-badge').textContent='1';
+    return true;
+  })()`);
   await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_UNREAD', 'reliable positive did not grant DM access');
-  const reliableToRevealMs = Math.round(performance.now() - reliableStartedAt);
-  await evaluate(primary, "document.querySelector('#messages span').textContent='Messages'; true");
+  assert.notEqual((await readAuthorization(isolated)).stored.dmMode, 'DM_UNREAD', 'positive unread leaked into another cookie store');
+  const reliableToRevealMs = Number(await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-reveal-ms')", value => value !== null, 'synthetic badge-to-reveal timing was not observed'));
+  assert.ok(Number.isFinite(reliableToRevealMs) && reliableToRevealMs >= 0);
+  await evaluate(primary, "document.querySelector('#messages-badge').remove(); true");
   const grace = await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_GRACE', 'last unread read did not start grace');
   assert.ok(grace.stored.dmDeadline > Date.now());
-  console.log(`PASS reliable positive and last-unread grace; synthetic DOM mutation to observed reveal took ${reliableToRevealMs} ms including BiDi polling`);
+  console.log(`PASS reliable positive and last-unread grace; synthetic DOM mutation to observed reveal took ${reliableToRevealMs.toFixed(2)} ms (${reliableToRevealMs <= 20 ? 'within' : 'above'} 20 ms target, excluding BiDi polling)`);
 
   await evaluate(primary, "history.pushState({},'', '/explore/'); true");
   await waitForAuthorization(primary, state => state.path === '/explore/' && !state.visible, 'grace exposed Explore');
   const continueControl = gateControl('Continue anyway');
   const startControl = gateControl('Start browsing');
   await waitForValue(primary, `(() => { const control = ${continueControl}; return Boolean(control && control.getClientRects().length); })()`, Boolean, 'override button did not appear');
+  const originalViewport = JSON.parse(await evaluate(primary, 'JSON.stringify({ width: innerWidth, height: innerHeight })'));
+  // Exercise split-tab dimensions on the actual gate in the disposable profile.
+  // The initial resize precedes pointer motion, so the CSS-centered globe can be checked.
+  const viewports = [
+    { width: 600, height: 720 }, { width: 1200, height: 360 },
+    { width: 360, height: 720 }, { width: 960, height: 540 }, { width: 320, height: 300 },
+  ];
+  for (const [index, viewport] of viewports.entries()) {
+    await setViewport(primary, viewport);
+    await assertGateLayout(primary, viewport, { centered: index === 0 });
+    if (index < 2 && process.env.ANTISCROLL_VIEWPORT_PREVIEWS === '1') {
+      await assertPointerFollows(primary, viewport, { x: viewport.width / 2, y: viewport.height / 2 });
+      await captureViewport(primary, `blocked-${viewport.width}x${viewport.height}`);
+    }
+    await assertReachable(primary, gateControl('Leave Instagram'), 'Leave Instagram');
+    await assertReachable(primary, continueControl, 'Continue anyway');
+    await assertPointerFollows(primary, viewport);
+  }
+  // Change only the isolated fixture's settings, then keep a real typed draft across resizes.
+  async function fixtureWordCount(count) {
+    await evaluate(primary, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-word-count', { detail: ${count} })); true`);
+    await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-word-count')", value => value === String(count),
+      `fixture word count ${count} was not saved`);
+    await delay(100); // Allow the background storage-change listener to process the fixture update.
+  }
+  await fixtureWordCount(100);
+  await setViewport(primary, viewports[0]);
+  await clickElement(primary, continueControl);
+  const longPrompt = await waitForValue(primary, `${gateShadow}.getElementById('antiscroll-typing-prompt')?.textContent`,
+    value => typeof value === 'string' && value.split(' ').length === 100, '100-word prompt did not appear');
+  await waitForValue(primary, "Array.from(document.fonts).some(face => face.family === 'AntiScroll Montserrat' && face.status === 'loaded')",
+    Boolean, 'bundled Montserrat did not load in the isolated extension');
+  await clickElement(primary, challengeInput);
+  await assertTape(primary, '');
+  assert.equal(await evaluate(primary, `${gateShadow}.querySelectorAll('.challenge-key').length`), 34,
+    'keyboard must include lowercase letters, punctuation and space');
+  const rowStarts = JSON.parse(await evaluate(primary, `JSON.stringify(Array.from(
+    ${gateShadow}.querySelectorAll('.challenge-key-row'), row => row.firstElementChild.getBoundingClientRect().x))`));
+  assert.ok(rowStarts.length === 4 && rowStarts[0] < rowStarts[1] && rowStarts[1] < rowStarts[2],
+    'keyboard rows should be staggered');
+  assert.equal(await evaluate(primary, `Array.from(${gateShadow}.querySelectorAll('.challenge-key'),
+    key => key.textContent).filter(text => /^[a-z]$/.test(text)).join('')`), 'qwertyuiopasdfghjklzxcvbnm',
+    'keyboard must use lowercase QWERTY labels');
+  await prepareTapeMotion(primary);
+  await typeText(primary, 'X');
+  await assertTapeMotion(primary);
+  assert.equal(await evaluate(primary, `${gateShadow}.querySelectorAll('.challenge-error').length`), 1,
+    'incorrect input must highlight the wrong letter');
+  assert.match(await evaluate(primary, `${gateShadow}.querySelector('.challenge-stats').textContent`), /0% accuracy/,
+    'accuracy must reflect an incorrect letter');
+  await typeText(primary, '\uE003'); // WebDriver Backspace
+  await assertTape(primary, '');
+  await typeText(primary, longPrompt.slice(0, 2));
+  await assertTape(primary, longPrompt.slice(0, 2));
+  let draftLength = 2;
+  for (const [index, viewport] of viewports.entries()) {
+    await setViewport(primary, viewport);
+    if (index === 2) {
+      // A real long prefix advances the tape before subsequent resizes.
+      await beginTapeInputTiming(primary);
+      for (let offset = 2; offset < 242; offset += 40) {
+        await typeText(primary, longPrompt.slice(offset, offset + 40));
+      }
+      await endTapeInputTiming(primary);
+      draftLength = 242;
+      const deep = await assertTape(primary, longPrompt.slice(0, draftLength));
+      assert.ok(deep.track.x < deep.viewport.x - 100, 'long prompt should move horizontally through the tape');
+    }
+    const layout = await assertGateLayout(primary, viewport, { challenge: true });
+    assert.equal(layout.input, longPrompt.slice(0, draftLength), 'typing draft must survive viewport resize');
+    await assertTape(primary, longPrompt.slice(0, draftLength));
+    if (index < 2 && process.env.ANTISCROLL_VIEWPORT_PREVIEWS === '1') {
+      await assertPointerFollows(primary, viewport, { x: viewport.width / 2, y: viewport.height / 2 });
+      await captureViewport(primary, `challenge-${viewport.width}x${viewport.height}`);
+    }
+    await assertReachable(primary, challengeInput, 'typing field');
+    await assertReachable(primary, startControl, 'Start browsing');
+    await assertReachable(primary, gateControl('Cancel'), 'Cancel');
+    await assertPointerFollows(primary, viewport);
+  }
+  await clickElement(primary, gateControl('Cancel'));
+  await waitForValue(primary, `Boolean(${continueControl} && !${continueControl}.hidden)`, Boolean, 'challenge did not cancel');
+  assert.equal(await evaluate(primary, `${challengeInput}.value`), '', 'cancel must clear the challenge draft');
+  await fixtureWordCount(10);
+  await setViewport(primary, null);
+  await waitForValue(primary, `innerWidth === ${originalViewport.width} && innerHeight === ${originalViewport.height}`, Boolean,
+    'original viewport was not restored');
+  console.log('PASS split viewports: blocked and 100-word challenge layouts, reachable controls, live pointer tracking, draft preservation and cancellation');
+  if (process.env.ANTISCROLL_GLOBE_PREVIEW === '1') {
+    await waitForValue(primary, `${particleLayersExpression}.length`, value => value === 2, 'preview particle textures did not rasterize');
+    const screenshot = await command('browsingContext.captureScreenshot', { context: primary, origin: 'viewport' });
+    const previewPath = path.join(tempRoot, 'antiscroll-globe-preview.png');
+    await writeFile(previewPath, Buffer.from(screenshot.data, 'base64'));
+    console.log(`Captured fixture preview: ${previewPath}`);
+  }
   await clickElement(primary, continueControl);
   const prompt = await waitForValue(primary, "document.querySelector('#antiscroll-gate').shadowRoot.getElementById('antiscroll-typing-prompt')?.textContent", value => typeof value === 'string' && value.split(' ').length === 10, 'typing prompt did not appear');
+  await assertTape(primary, '');
+  await setViewport(primary, { width: 1600, height: 900 });
+  await assertTape(primary, '');
+  const desktopTape = JSON.parse(await evaluate(primary, `(() => {
+    const shadow = ${gateShadow};
+    const prompt = shadow.querySelector('.challenge-prompt');
+    const caret = shadow.querySelector('.challenge-caret').getBoundingClientRect();
+    const bounds = prompt.getBoundingClientRect();
+    return JSON.stringify({ size: parseFloat(getComputedStyle(prompt).fontSize),
+      family: getComputedStyle(prompt).fontFamily,
+      caretDelta: Math.abs(caret.x + caret.width / 2 - bounds.x - bounds.width / 2),
+      caretHeight: caret.height });
+  })()`));
+  assert.equal(desktopTape.size, 80, 'desktop tape should reach the 5rem font cap');
+  assert.match(desktopTape.family, /AntiScroll Montserrat/);
+  assert.ok(desktopTape.caretDelta < 1 && desktopTape.caretHeight >= 3, 'underline caret should be centered');
+  await captureViewport(primary, 'challenge-desktop');
+  await setViewport(primary, null);
+  await typeText(primary, '\uE004'); // WebDriver Tab
+  await waitForValue(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning:not([hidden])'))`, Boolean,
+    'leaving the input should show the focus warning');
+  await clickElement(primary, challengeInput);
+  await waitForValue(primary, `${gateShadow}.activeElement?.id === 'antiscroll-typing-input'`, Boolean,
+    'clicking the tape should focus its native input');
+  assert.equal(await evaluate(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning:not([hidden])'))`), false,
+    'focus warning should clear when typing resumes');
   const pastePrevented = await evaluate(primary, `(() => { const field = document.querySelector('#antiscroll-gate').shadowRoot.getElementById('antiscroll-typing-input'); return !field.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true})); })()`);
   assert.equal(pastePrevented, true);
   await typeText(primary, 'x');
   assert.equal(await evaluate(primary, `${startControl}.disabled`), true);
+  await evaluate(primary, `(() => {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'challenge-native-modal';
+    dialog.innerHTML = '<button autofocus>Native modal control</button>';
+    document.body.append(dialog);
+    dialog.showModal();
+    return true;
+  })()`);
+  await waitForValue(primary, "document.getElementById('antiscroll-gate').shadowRoot.activeElement?.id === 'antiscroll-typing-input'", Boolean, 'late native dialog interrupted challenge focus');
+  assert.equal(await evaluate(primary, "document.getElementById('antiscroll-gate').shadowRoot.activeElement.value"), 'x', 'late native dialog lost partially typed challenge text');
+  await evaluate(primary, "document.getElementById('challenge-native-modal').close(); document.getElementById('challenge-native-modal').remove(); true");
   await typeText(primary, '\uE003'); // WebDriver Backspace key
   await typeText(primary, prompt);
   const typedValue = await evaluate(primary, "document.querySelector('#antiscroll-gate').shadowRoot.getElementById('antiscroll-typing-input').value");
   assert.equal(typedValue, prompt);
-  assert.equal(await evaluate(primary, `${startControl}.disabled`), true, 'typing alone must not start browsing before the wait');
-  await waitForValue(primary, `!${startControl}.disabled`, Boolean, 'completed challenge was not enabled after the wait', 6_000);
+  const completionState = `JSON.stringify({ disabled: ${startControl}.disabled,
+    timer: ${gateShadow}.querySelector('.challenge-timer').textContent,
+    feedback: ${gateShadow}.querySelector('.challenge-feedback').textContent,
+    stats: ${gateShadow}.querySelector('.challenge-stats').textContent,
+    active: Boolean(${gateShadow}.querySelector('.challenge-active')),
+    enteredCharacters: ${challengeInput}.value.length })`;
+  const typedState = JSON.parse(await evaluate(primary, completionState));
+  if (typedState.timer !== 'Wait complete') {
+    assert.equal(typedState.disabled, true, 'typing alone must not enable browsing before the wait');
+  }
+  await waitForValue(primary, completionState, value => !JSON.parse(value).disabled,
+    'completed challenge was not enabled after the wait', 6_000);
   assert.equal((await readAuthorization(primary)).visible, false, 'wait and correct input still require explicit start');
   await clickElement(primary, startControl);
   const full = await waitForAuthorization(primary, state => state.visible && Number.isSafeInteger(state.stored?.fullDeadline), 'explicit challenge start did not reveal Explore');
   const fullDeadline = full.stored.fullDeadline;
   const secondaryFull = await waitForAuthorization(secondary, state => state.visible && Number.isSafeInteger(state.stored?.fullDeadline), 'full browsing was not shared with second tab');
   assert.equal(secondaryFull.stored.fullDeadline, fullDeadline);
+  const isolatedDuringFull = await readAuthorization(isolated);
+  assert.equal(isolatedDuringFull.stored.fullDeadline, null, 'full browsing deadline leaked into another cookie store');
+  assert.equal(isolatedDuringFull.visible, false, 'another cookie store revealed Explore during default-store FULL');
   await evaluate(secondary, "history.pushState({},'', '/reels/'); true");
   await waitForAuthorization(secondary, state => state.path === '/reels/' && state.visible, 'full browsing did not permit Reels');
   console.log('PASS typing override: paste prevention, error correction via WebDriver keys, timer, explicit start, shared full deadline');
 
   await waitForAuthorization(primary, state => state.stored?.fullDeadline === null && !state.visible && state.bodyInert, 'full expiry did not cover Explore', Math.max(5000, fullDeadline - Date.now() + 5000));
   await waitForAuthorization(secondary, state => state.stored?.fullDeadline === null && !state.visible && state.bodyInert, 'full expiry did not cover Reels');
+  await command('browser.removeUserContext', { userContext });
   console.log('PASS full expiry: forbidden active routes in both tabs covered without refreshing');
 } catch (error) {
   console.error(`Smoke assertion failure: ${error.stack ?? error}`);
@@ -702,7 +1422,7 @@ try {
   let cleaned = false;
   for (let attempt = 0; attempt < 8 && !cleaned; attempt += 1) {
     try {
-      await rm(profileRoot, { recursive: true, force: true });
+      await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       cleaned = true;
     } catch (error) {
       if (attempt === 7) throw error;

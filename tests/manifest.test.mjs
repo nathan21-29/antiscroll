@@ -13,6 +13,7 @@ test('gate assets run at document_start on top-level Instagram pages', async () 
   assert.equal(content.css_origin, 'user');
   assert.ok(content.css?.includes('content/styles.css'), 'fail-closed CSS loads with the gate');
   assert.deepEqual(content.js, [
+    'content/glow.js',
     'content/gate.js',
     'content/detection.js',
     'shared/observation.js',
@@ -55,4 +56,18 @@ test('host access stays scoped to Instagram and permissions support observation 
 test('settings page is accessible through the extension options', async () => {
   assert.equal(manifest.options_ui.page, 'options/index.html');
   await access(new URL(`../${manifest.options_ui.page}`, import.meta.url));
+});
+
+test('Firefox data consent metadata declares the local-only data practice', () => {
+  assert.deepEqual(manifest.browser_specific_settings.gecko.data_collection_permissions, {
+    required: ['none'],
+  });
+});
+
+test('only the bundled font is exposed as a web-accessible resource', async () => {
+  assert.deepEqual(manifest.web_accessible_resources, ['assets/montserrat-latin.woff2']);
+  const font = await readFile(new URL('../assets/montserrat-latin.woff2', import.meta.url));
+  assert.equal(font.subarray(0, 4).toString('ascii'), 'wOF2');
+  const license = await readFile(new URL('../assets/Montserrat-OFL.txt', import.meta.url), 'utf8');
+  assert.match(license, /SIL Open Font License, Version 1\.1/);
 });

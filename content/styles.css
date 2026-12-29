@@ -1,6 +1,6 @@
 /* Installed before gate.js. Only an explicit visibility grant reveals the page. */
 html:not([data-antiscroll-visible="true"]) {
-  background: #f7f5f1 !important;
+  background: #000000 !important;
   overflow: hidden !important;
 }
 
@@ -27,24 +27,12 @@ html > #antiscroll-gate {
   place-items: center !important;
   overflow: auto !important;
   overscroll-behavior: contain !important;
-  background: #f7f5f1 !important;
-  color: #272b28 !important;
-  color-scheme: light !important;
+  background: #000000 !important;
+  color: #f8f5f4 !important;
+  color-scheme: dark !important;
   font: 16px/1.5 system-ui, sans-serif !important;
 }
 
 html[data-antiscroll-visible="true"] > #antiscroll-gate {
   display: none !important;
-}
-
-@media (prefers-color-scheme: dark) {
-  html:not([data-antiscroll-visible="true"]),
-  html > #antiscroll-gate {
-    background: #202320 !important;
-  }
-
-  html > #antiscroll-gate {
-    color: #efeee8 !important;
-    color-scheme: dark !important;
-  }
 }

@@ -6,11 +6,14 @@
   let covered = true;
   let root = null;
   let host;
+  let modal;
+  let glowEffect;
   let panel;
   let heading;
   let status;
   let recovery;
   let recoveryAction = null;
+  let fontRequested = false;
   let message = checkingMessage;
   let returnFocus = null;
   const ownedInert = new Set();
@@ -19,53 +22,205 @@
     host = document.createElement("div");
     host.id = "antiscroll-gate";
     const shadow = host.attachShadow({ mode: "open" });
+    // Entering the native modal top layer also lets the gate receive input
+    // when an already-open Instagram dialog has made the document inert.
+    modal = document.createElement("dialog");
+    modal.addEventListener("cancel", event => event.preventDefault());
 
     // A constructed stylesheet keeps the gate self-contained in the shadow tree.
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(`
+      dialog {
+        --accent: #f0d3c9;
+        --muted: #b9aaa6;
+        --surface: #332f2e;
+        position: fixed;
+        inset: 0;
+        width: auto;
+        height: auto;
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        overflow: auto;
+        overscroll-behavior: contain;
+        background: inherit;
+        color: inherit;
+        font: inherit;
+      }
+      dialog[open] { display: grid; place-items: center; }
+      dialog::backdrop { background: transparent; }
+      .glow-viewport {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        overflow: clip;
+        pointer-events: none;
+      }
+      .cursor-glow {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: min(90vmin, 52rem);
+        aspect-ratio: 1;
+        transform: translate3d(50vw, 50vh, 0) translate(-50%, -50%);
+        background: radial-gradient(circle closest-side,
+          rgb(240 211 201 / 8%), rgb(240 211 201 / 3%) 52%,
+          transparent 100%);
+        will-change: transform;
+      }
+      .particle-globe-layer {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        opacity: .9;
+        animation: particle-spin 33s linear infinite paused;
+        will-change: transform;
+      }
+      .particle-globe-layer:nth-child(2) {
+        opacity: .78;
+        animation-duration: 47s;
+        animation-direction: reverse;
+      }
+      dialog[open] .particle-running .particle-globe-layer {
+        animation-play-state: running;
+      }
+      @keyframes particle-spin {
+        to { transform: rotate(1turn); }
+      }
       section {
+        position: relative;
+        z-index: 1;
         box-sizing: border-box;
-        width: min(100%, 32rem);
+        width: min(100%, 36rem);
+        min-width: 0;
         align-self: safe center;
-        padding: clamp(1rem, 6vh, 2.5rem) clamp(1rem, 5vw, 1.75rem);
+        padding: clamp(1rem, 6vh, 2.5rem) clamp(1rem, 5vw, 2rem);
+      }
+      .gate-actions {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        vertical-align: middle;
+        max-width: 100%;
+        gap: .5rem;
       }
       .brand {
         margin: 0 0 1.25rem;
-        font-size: .8rem;
+        color: var(--accent);
+        font-size: .85rem;
         font-weight: 650;
-        letter-spacing: .1em;
-        text-transform: uppercase;
-        opacity: .65;
+        letter-spacing: .03em;
       }
       h1 {
         margin: 0 0 .65rem;
-        font-size: clamp(1.8rem, 6vw, 2.6rem);
-        line-height: 1.2;
+        font-size: clamp(1.75rem, 6vw, 3.25rem);
+        line-height: 1.12;
         font-weight: 600;
-        letter-spacing: -.035em;
+        letter-spacing: -.045em;
+        text-shadow: 0 2px 12px #000;
       }
       p { margin: 0 0 1.75rem; }
+      #gate-status { color: var(--muted); text-shadow: 0 1px 8px #000; }
       button {
+        max-width: 100%;
         padding: .7rem 1.1rem;
-        border: 1px solid currentColor;
-        border-radius: 6px;
-        background: transparent;
-        color: inherit;
+        border: 1px solid #73645f;
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--accent);
         font: inherit;
         cursor: pointer;
       }
-      button:hover { background: light-dark(#e9e7e2, #343a34); }
+      button:hover { background: #48403d; }
       button[hidden] { display: none !important; }
-      .recovery { margin: .5rem 0 0 .5rem; }
-      :focus-visible { outline: 2px solid currentColor; outline-offset: 4px; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+      h1:focus-visible { outline: none; }
+      @media (max-width: 420px) {
+        section { padding-inline: 1rem; }
+        .gate-actions { display: flex; }
+      }
+      /* Give the typing tape the full available width. Keep the introduction
+         and leave action together above it, including in short split panes. */
+      section:has(.challenge-active) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        width: min(100%, 100rem);
+        padding: clamp(.5rem, 2.5vh, 2rem) clamp(1rem, 3vw, 3rem);
+        column-gap: 1rem;
+        row-gap: clamp(.35rem, 1.5vh, 1rem);
+      }
+      section:has(.challenge-active) .gate-intro { min-width: 0; }
+      section:has(.challenge-active) .brand {
+        margin: 0 0 .15rem;
+        font-size: .75rem;
+      }
+      section:has(.challenge-active) h1 {
+        margin: 0 0 .15rem;
+        font-size: clamp(1.4rem, 3.5vh, 2.25rem);
+        line-height: 1.12;
+      }
+      section:has(.challenge-active) #gate-status {
+        margin: 0;
+        font-size: .9rem;
+        line-height: 1.3;
+      }
+      section:has(.challenge-active) .gate-actions { justify-self: end; }
+      section:has(.challenge-active) .challenge-active {
+        grid-column: 1 / -1;
+        min-width: 0;
+        width: 100%;
+        margin-top: 0;
+      }
+      @media (max-height: 620px) {
+        section { padding-block: clamp(.75rem, 3vh, 1.25rem); }
+        .brand { margin-bottom: .55rem; }
+        h1 { font-size: clamp(1.7rem, 5.5vmin, 2.6rem); margin-bottom: .45rem; }
+        #gate-status { margin-bottom: .9rem; }
+        button { padding: .55rem .85rem; }
+      }
+      @media (max-height: 620px) {
+        section:has(.challenge-active) {
+          padding-block: .35rem;
+          row-gap: .25rem;
+        }
+        section:has(.challenge-active) .brand { font-size: .7rem; }
+        section:has(.challenge-active) h1 { font-size: 1.35rem; }
+        section:has(.challenge-active) #gate-status { font-size: .8rem; }
+        section:has(.challenge-active) .gate-actions button { padding: .4rem .65rem; }
+      }
+      @media (max-height: 480px) and (min-width: 720px) {
+        section:has(.challenge-active) .gate-intro {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: baseline;
+          gap: .2rem .7rem;
+        }
+        section:has(.challenge-active) .brand,
+        section:has(.challenge-active) h1 { margin: 0; }
+      }
+      @media (max-width: 420px) {
+        section:has(.challenge-active) { column-gap: .4rem; }
+        section:has(.challenge-active) .gate-actions { display: flex; }
+        section:has(.challenge-active) .gate-actions button { padding: .4rem .55rem; }
+      }
     `);
     shadow.adoptedStyleSheets = [sheet];
 
+    const glowViewport = document.createElement("div");
+    glowViewport.className = "glow-viewport";
+    glowViewport.setAttribute("aria-hidden", "true");
+    const glow = document.createElement("div");
+    glow.className = "cursor-glow";
+    glowViewport.append(glow);
+    glowEffect = AntiScrollGlow.mount(modal, glow);
+
     panel = document.createElement("section");
-    panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-modal", "true");
-    panel.setAttribute("aria-labelledby", "gate-heading");
-    panel.setAttribute("aria-describedby", "gate-status");
+    modal.setAttribute("aria-labelledby", "gate-heading");
+    modal.setAttribute("aria-describedby", "gate-status");
 
     const brand = document.createElement("p");
     brand.className = "brand";
@@ -95,8 +250,15 @@
       if (event.isTrusted && covered) recoveryAction?.();
     });
 
-    panel.append(brand, heading, status, leave, recovery);
-    shadow.append(panel);
+    const intro = document.createElement("div");
+    intro.className = "gate-intro";
+    intro.append(brand, heading, status);
+    const actions = document.createElement("div");
+    actions.className = "gate-actions";
+    actions.append(leave, recovery);
+    panel.append(intro, actions);
+    modal.append(glowViewport, panel);
+    shadow.append(modal);
 
     // Native controls retain their default actions while events from the gate
     // stay out of Instagram's delegated event handlers.
@@ -136,6 +298,7 @@
         message = checkingMessage;
         returnFocus = null;
         setRecovery(null);
+        glowEffect?.reset();
       }
       releaseInert();
       rootObserver.disconnect();
@@ -151,6 +314,8 @@
     if (!root) return;
 
     if (!covered) {
+      glowEffect?.reset();
+      if (modal?.open) modal.close();
       releaseInert();
       if (root.getAttribute(visibleAttribute) !== "true") {
         root.setAttribute(visibleAttribute, "true");
@@ -164,7 +329,13 @@
     if (needsMount) root.append(host);
     if (status.textContent !== message) status.textContent = message;
     makePageInert();
-    if (needsMount || document.activeElement !== host) {
+    const needsOpen = !modal.matches(":modal");
+    if (needsOpen) {
+      if (modal.open) modal.close();
+      modal.showModal();
+    }
+    if (needsMount || needsOpen) glowEffect.activate();
+    if (needsMount || needsOpen || document.activeElement !== host) {
       heading.focus();
     }
   }
@@ -196,15 +367,61 @@
     }
   }, true);
 
+  // Native dialogs may open after the gate is already mounted. Keep the
+  // gate above the newly opened dialog without closing Instagram's dialog.
+  document.addEventListener("beforetoggle", event => {
+    const dialog = event.target;
+    if (!covered || dialog === host || dialog === modal || dialog.localName !== "dialog" || event.newState !== "open") return;
+    const focused = host?.shadowRoot.activeElement;
+    queueMicrotask(() => {
+      if (!covered || !host?.isConnected || !dialog.matches(":modal")) return;
+      if (modal.open) modal.close();
+      modal.showModal();
+      (focused || heading).focus({ preventScroll: true });
+    });
+  }, true);
+
   // The back-forward cache may restore this exact document later. Its next
   // authorization must be reconciled before it becomes visible again.
   window.addEventListener("pagehide", () => cover());
+
+  async function loadChallengeFont(container) {
+    if (fontRequested) return;
+    fontRequested = true;
+    try {
+      // Read only the packaged extension asset. Passing bytes to FontFace
+      // avoids a font URL request under the Instagram document's font-src CSP.
+      const response = await fetch(browser.runtime.getURL("assets/montserrat-latin.woff2"));
+      if (!response.ok) return;
+      const bytes = await response.arrayBuffer();
+      const face = new FontFace("AntiScroll Montserrat", bytes, {
+        style: "normal", weight: "400 600", display: "swap",
+      });
+      const loaded = await face.load();
+      document.fonts.add(loaded);
+      container.dispatchEvent(new Event("antiscroll-font-ready"));
+    } catch {
+      // The challenge remains usable with the system sans-serif fallback.
+    }
+  }
 
   // Shared only with subsequent content scripts in the extension's isolated
   // world. The authorization and route controller decides when to call reveal.
   function mountChallenge(callbacks) {
     if (!host) createGate();
-    return AntiScrollChallengeUI.mount(panel, callbacks);
+    const challenge = AntiScrollChallengeUI.mount(panel, callbacks);
+    const container = panel.querySelector(".antiscroll-challenge");
+    // Load the packaged font only when the user actually opens the challenge.
+    // The fallback remains usable if font loading fails during extension reload.
+    if (container && !fontRequested) {
+      const observer = new MutationObserver(() => {
+        if (!container.classList.contains("challenge-active")) return;
+        observer.disconnect();
+        void loadChallengeFont(container);
+      });
+      observer.observe(container, { attributes: true, attributeFilter: ["class"] });
+    }
+    return challenge;
   }
 
   function setRecovery(action) {

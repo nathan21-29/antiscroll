@@ -6,7 +6,7 @@
   const words = `about above across again after against along always among animal
     answer around arrive away back base beach bear become before begin below
     best bird black blue body both bread bring brown build busy call calm came
-    carry case catch cause change chair child city clear close cloud cold color
+    carry case catch cause change chair child city clear close cloud cold colour
     come common could count country cover cross day deep different direct door
     down draw dream drive early earth easy edge end enough equal even every
     example face fact fair fall family fast feel few field find fine fire first

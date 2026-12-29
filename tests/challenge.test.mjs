@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
@@ -58,20 +59,33 @@ class FakeNode {
     this.children = [];
     this.className = '';
     this.textContent = '';
+    this.selectionStart = 0;
     this.value = '';
     this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.clientWidth = 400;
+    this.offsetWidth = 10;
+    this.offsetLeft = 0;
+    this.style = { setProperty(name, value) { this[name] = value; } };
+    this.dataset = {};
     this.attributes = new Map();
     this.handlers = new Map();
     this.classList = {
+      contains: name => this.className.split(' ').includes(name),
       toggle: (name, included) => {
         const classes = new Set(this.className.split(' ').filter(Boolean));
         if (included) classes.add(name);
         else classes.delete(name);
         this.className = [...classes].join(' ');
       },
-      add: name => this.classList.toggle(name, true),
-      remove: name => this.classList.toggle(name, false),
+      add: (...names) => names.forEach(name => this.classList.toggle(name, true)),
+      remove: (...names) => names.forEach(name => this.classList.toggle(name, false)),
     };
+  }
+  get value() { return this.textValue; }
+  set value(value) {
+    if (value !== this.textValue) this.selectionStart = value.length;
+    this.textValue = value;
   }
   append(...nodes) {
     for (const node of nodes) {
@@ -84,8 +98,10 @@ class FakeNode {
     this.append(...nodes);
   }
   setAttribute(name, value) { this.attributes.set(name, value); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
   getRootNode() { return this.root; }
-  getBoundingClientRect() { return { top: 10, bottom: 30 }; }
+  getBoundingClientRect() { return { top: 10, bottom: 30, left: this.offsetLeft, right: this.offsetLeft + this.offsetWidth, width: this.offsetWidth, height: 20 }; }
   focus() { this.root.focused = this; }
   addEventListener(type, callback) { this.handlers.set(type, callback); }
   async dispatch(type, properties = {}) {
@@ -102,10 +118,11 @@ class FakeNode {
   }
 }
 
-function createUIHarness(callbacks = {}) {
+function createUIHarness(callbacks = {}, wordCount = 10) {
   const root = { adoptedStyleSheets: [] };
+  const window = new EventTarget();
   const panel = new FakeNode('section', root);
-  const challenge = createChallenge({ wordCount: 10, waitMs: 30_000, now: 1_000 });
+  const challenge = createChallenge({ wordCount, waitMs: 30_000, now: 1_000 });
   const calls = [];
   const handlers = {
     start() { calls.push(['start']); return challenge; },
@@ -117,6 +134,7 @@ function createUIHarness(callbacks = {}) {
   let timer = null;
   const context = vm.createContext({
     AntiScrollChallenge: globalThis.AntiScrollChallenge,
+    window,
     document: {
       createElement: tag => new FakeNode(tag, root),
       createDocumentFragment: () => new FakeNode('#fragment', root),
@@ -129,13 +147,20 @@ function createUIHarness(callbacks = {}) {
   vm.runInContext(uiSource, context);
   const api = context.AntiScrollChallengeUI.mount(panel, handlers);
   return {
-    api, challenge, calls, root,
+    api, challenge, calls, root, window,
     continueButton: panel.find(node => node.textContent === 'Continue anyway'),
     startButton: panel.find(node => node.textContent === 'Start browsing'),
     cancelButton: panel.find(node => node.textContent === 'Cancel'),
     container: panel.find(node => node.className === 'antiscroll-challenge'),
-    input: panel.find(node => node.tagName === 'textarea'),
+    input: panel.find(node => node.id === 'antiscroll-typing-input'),
     prompt: panel.find(node => node.className === 'challenge-prompt'),
+    track: panel.find(node => node.className === 'challenge-track'),
+    caret: panel.find(node => node.className === 'challenge-caret'),
+    get extra() { return panel.find(node => node.className === 'challenge-extra-text'); },
+    stats: panel.find(node => node.className === 'challenge-stats'),
+    keys: panel.find(node => node.className === 'challenge-keyboard'),
+    warnings: panel.find(node => node.textContent === 'Typing field is out of focus.'),
+    feedback: panel.find(node => node.className === 'challenge-feedback'),
     timerActive: () => timer !== null,
     advance(value) { now = value; timer?.(); },
   };
@@ -155,14 +180,14 @@ test('challenge UI requires correct typing, elapsed wait, and an explicit start 
   const correct = ui.challenge.prompt;
   ui.input.value = '?' + correct.slice(1);
   await ui.input.dispatch('input');
-  assert.match(ui.prompt.children[0].className, /challenge-error/);
+  assert.match(ui.track.children[0].className, /challenge-error/);
   assert.equal(ui.startButton.disabled, true);
   await ui.startButton.dispatch('click');
   assert.equal(ui.calls.length, 1);
 
   ui.input.value = correct;
   await ui.input.dispatch('input');
-  assert.match(ui.prompt.children[0].className, /challenge-correct/);
+  assert.match(ui.track.children[0].className, /challenge-correct/);
   assert.equal(ui.startButton.disabled, true);
   await ui.startButton.dispatch('click');
   assert.equal(ui.calls.length, 1);
@@ -178,6 +203,58 @@ test('challenge UI requires correct typing, elapsed wait, and an explicit start 
   assert.deepEqual(ui.calls, [['start'], ['submit', ui.challenge.id, correct]]);
   assert.equal(ui.container.hidden, true);
   assert.equal(ui.timerActive(), false);
+});
+
+test('active challenge centers the current character horizontally and remeasures on resize', async () => {
+  const ui = createUIHarness({}, 100);
+  assert.equal(getEventListeners(ui.window, 'resize').length, 0);
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  assert.equal(getEventListeners(ui.window, 'resize').length, 1);
+  const chars = ui.track.children;
+  chars.forEach((char, index) => { char.offsetLeft = index * 12; char.offsetWidth = 12; });
+  ui.input.value = ui.challenge.prompt.slice(0, 30);
+  await ui.input.dispatch('input');
+  ui.window.dispatchEvent(new Event('resize'));
+  assert.equal(ui.track.style.transform, 'translate3d(-366px, 0, 0)');
+  chars.forEach((char, index) => { char.offsetLeft = index * 20; char.offsetWidth = 20; });
+  ui.window.dispatchEvent(new Event('resize'));
+  assert.equal(ui.track.style.transform, 'translate3d(-610px, 0, 0)');
+  assert.equal(ui.caret.style.width, '20px');
+  ui.input.selectionStart = 2;
+  await ui.input.dispatch('selectionchange');
+  assert.equal(ui.track.style.transform, 'translate3d(-50px, 0, 0)');
+  assert.match(chars[2].className, /challenge-current/);
+  await ui.cancelButton.dispatch('click');
+  assert.equal(getEventListeners(ui.window, 'resize').length, 0);
+  assert.equal(ui.track.children.length, 0);
+  assert.equal(ui.track.style.transform, 'translate3d(0, 0, 0)');
+});
+
+test('extra characters stay on the tape and the caret follows their measured width', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  const target = ui.challenge.prompt;
+  ui.input.value = target + '!?';
+  await ui.input.dispatch('input');
+  assert.equal(ui.extra.children.map(node => node.textContent).join(''), '!?');
+  assert.ok(ui.extra.children.every(node => node.className.includes('challenge-extra')));
+  ui.extra.children[0].offsetLeft = 500;
+  ui.extra.children[0].offsetWidth = 8;
+  ui.extra.children[1].offsetLeft = 508;
+  ui.extra.children[1].offsetWidth = 14;
+  ui.window.dispatchEvent(new Event('resize'));
+  assert.equal(ui.track.style.transform, 'translate3d(-529px, 0, 0)');
+  assert.equal(ui.caret.style.width, '14px');
+  ui.input.selectionStart = target.length;
+  await ui.input.dispatch('selectionchange');
+  assert.equal(ui.track.style.transform, 'translate3d(-504px, 0, 0)');
+  assert.equal(ui.caret.style.width, '8px');
+  ui.input.value = target;
+  await ui.input.dispatch('input');
+  assert.equal(ui.extra.children.length, 0);
+  assert.equal(ui.startButton.disabled, true);
 });
 
 test('paste and drop are prevented, wait-first completion still requires typing, and cancellation resets UI', async () => {
@@ -221,7 +298,7 @@ test('hiding a pending challenge cancels its identity and ignores late start res
   assert.deepEqual(cancelled, [ui.challenge.id]);
   assert.equal(ui.container.hidden, true);
   assert.equal(ui.timerActive(), false);
-  assert.equal(ui.prompt.children.length, 0);
+  assert.equal(ui.track.children.length, 0);
 });
 
 test('synthetic button clicks and inserted text cannot complete the challenge', async () => {
@@ -251,4 +328,148 @@ test('synthetic button clicks and inserted text cannot complete the challenge', 
   assert.deepEqual(ui.calls, [['start']]);
   await ui.startButton.dispatch('click');
   assert.deepEqual(ui.calls, [['start'], ['submit', ui.challenge.id, ui.challenge.prompt]]);
+});
+
+test('correcting earlier words follows the caret and overlong input explains the extra text', async () => {
+  const ui = createUIHarness({}, 100);
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  const correct = ui.challenge.prompt;
+  const typed = correct.slice(0, -1);
+  ui.input.value = '?' + typed.slice(1);
+  await ui.input.dispatch('input');
+  const chars = ui.track.children;
+  assert.match(chars[0].className, /challenge-error/);
+  assert.match(chars[typed.length].className, /challenge-current/);
+
+  ui.input.selectionStart = 0;
+  await ui.input.dispatch('selectionchange');
+  assert.match(chars[0].className, /challenge-current/);
+  assert.doesNotMatch(chars[typed.length].className, /challenge-current/);
+
+  ui.input.value = correct + ' extra';
+  await ui.input.dispatch('input');
+  ui.advance(ui.challenge.readyAt);
+  assert.equal(ui.startButton.disabled, true);
+  assert.match(ui.feedback.textContent, /Remove the extra text/);
+
+  ui.input.value = correct;
+  await ui.input.dispatch('input');
+  assert.equal(ui.startButton.disabled, false);
+  assert.equal(ui.feedback.textContent, 'Ready to start browsing.');
+});
+
+test('typing updates word progress and accuracy while the keymap reacts to presses', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  const [progress, accuracy] = ui.stats.children;
+  const keyFor = letter => ui.keys.find(node => node.textContent === (letter === ' ' ? 'space' : letter));
+  const first = ui.challenge.prompt[0];
+  assert.equal(progress.textContent, '0 / 10 words');
+  assert.equal(accuracy.textContent, '100% accuracy');
+  assert.doesNotMatch(keyFor(first).className, /challenge-next|challenge-pressed/);
+
+  await ui.input.dispatch('keydown', { key: first });
+  assert.match(keyFor(first).className, /challenge-pressed/);
+  await ui.input.dispatch('keyup', { key: first });
+  assert.match(keyFor(first).className, /challenge-pressed/, 'quick taps remain visible');
+  await keyFor(first).dispatch('animationend');
+  assert.doesNotMatch(keyFor(first).className, /challenge-pressed/);
+  const wrong = first === 'x' ? 'z' : 'x';
+  await ui.input.dispatch('keydown', { key: wrong, getModifierState: name => name === 'CapsLock' });
+  assert.match(keyFor(wrong).className, /challenge-wrong/);
+  const caps = ui.container.find(node => node.textContent === 'Caps Lock is on.');
+  assert.equal(caps.hidden, false);
+  await ui.input.dispatch('blur');
+  assert.equal(ui.warnings.hidden, false);
+  assert.doesNotMatch(keyFor(wrong).className, /challenge-pressed|challenge-wrong/);
+  await ui.input.dispatch('focus');
+  assert.equal(ui.warnings.hidden, true);
+
+  const firstWord = ui.challenge.prompt.split(' ')[0];
+  ui.input.value = firstWord + ' ?';
+  await ui.input.dispatch('input');
+  assert.equal(progress.textContent, '1 / 10 words');
+  assert.equal(accuracy.textContent, `${Math.round((firstWord.length + 1) / (firstWord.length + 2) * 100)}% accuracy`);
+  ui.input.selectionStart = 0;
+  await ui.input.dispatch('selectionchange');
+  assert.doesNotMatch(keyFor(first).className, /challenge-next/, 'moving the caret does not predict keys');
+  assert.equal(ui.startButton.disabled, true);
+  assert.deepEqual(ui.calls, [['start']]);
+});
+
+test('punctuation reacts to real presses and repeated keys restart the flash', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  const keyFor = letter => ui.keys.find(node => node.textContent === letter);
+  for (const letter of ['[', ']', ';', "'", ',', '.', '/']) assert.ok(keyFor(letter));
+  const key = keyFor(';');
+  let reflows = 0;
+  Object.defineProperty(key, 'offsetWidth', { get() { reflows++; return 10; } });
+  await ui.input.dispatch('keydown', { key: ';', isTrusted: false });
+  assert.doesNotMatch(key.className, /challenge-pressed/);
+  await ui.input.dispatch('keydown', { key: ';' });
+  await ui.input.dispatch('keyup', { key: ';' });
+  assert.match(key.className, /challenge-pressed/);
+  assert.match(key.className, /challenge-wrong/);
+  await ui.input.dispatch('keydown', { key: ';' });
+  assert.equal(reflows, 0);
+  assert.match(key.className, /challenge-pressed/);
+  assert.match(key.className, /challenge-alternate/);
+  await ui.input.dispatch('keydown', { key: ';' });
+  assert.equal(reflows, 0);
+  assert.doesNotMatch(key.className, /challenge-alternate/);
+  const other = keyFor(',');
+  await ui.input.dispatch('keydown', { key: ',' });
+  await key.dispatch('animationend');
+  assert.match(other.className, /challenge-pressed/, 'a previous key finishing cannot clear the active flash');
+  await other.dispatch('animationend');
+  assert.doesNotMatch(other.className, /challenge-pressed|challenge-wrong/);
+  await ui.input.dispatch('keydown', { key: ';', ctrlKey: true });
+  assert.doesNotMatch(key.className, /challenge-pressed|challenge-wrong/);
+});
+
+test('every supported length renders one tape character per prompt character', async () => {
+  for (const count of counts) {
+    const ui = createUIHarness({}, count);
+    ui.api.setAvailable(true);
+    await ui.continueButton.dispatch('click');
+    assert.equal(ui.track.children.map(node => node.textContent).join(''), ui.challenge.prompt);
+    ui.input.value = ui.challenge.prompt;
+    await ui.input.dispatch('input');
+    assert.equal(ui.stats.children[0].textContent, `${count} / ${count} words`);
+    assert.equal(ui.stats.children[1].textContent, '100% accuracy');
+    assert.equal(ui.startButton.disabled, true);
+    ui.advance(ui.challenge.readyAt);
+    assert.equal(ui.startButton.disabled, false);
+    await ui.cancelButton.dispatch('click');
+    assert.equal(ui.track.children.length, 0);
+  }
+});
+
+test('progress and accuracy remain correct after edits, deletions and extra characters', async () => {
+  const ui = createUIHarness({}, 25);
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  const target = ui.challenge.prompt;
+  const states = [target.slice(0, 18), target.slice(0, 6) + '?' + target.slice(7, 18),
+    target.slice(0, 5), '?' + target.slice(1, 30), target.slice(0, 30), target,
+    target + ' xyz', target.slice(0, -3), target.slice(0, -1) + '?', target];
+  for (const value of states) {
+    ui.input.value = value;
+    await ui.input.dispatch('input');
+    const correct = [...value].filter((letter, index) => letter === target[index]).length;
+    let prefix = 0;
+    while (prefix < value.length && value[prefix] === target[prefix]) prefix++;
+    const completed = [...target.matchAll(/ /g)].filter(match => match.index + 1 <= prefix).length
+      + Number(prefix === target.length);
+    assert.equal(ui.stats.children[0].textContent, `${completed} / 25 words`);
+    assert.equal(ui.stats.children[1].textContent, `${value.length ? Math.round(correct / value.length * 100) : 100}% accuracy`);
+    for (const [index, character] of ui.track.children.slice(0, target.length).entries()) {
+      assert.equal(character.className.includes('challenge-correct'), index < value.length && value[index] === target[index]);
+      assert.equal(character.className.includes('challenge-error'), index < value.length && value[index] !== target[index]);
+    }
+  }
 });

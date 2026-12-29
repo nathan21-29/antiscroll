@@ -2,92 +2,136 @@
   "use strict";
 
   const styles = `
-    .antiscroll-challenge { margin-top: 1rem; }
+    .antiscroll-challenge { margin-top: 1rem; min-width: 0; }
     .antiscroll-challenge:not(.challenge-active) {
       display: inline-block;
-      margin: .5rem 0 0 .5rem;
+      vertical-align: middle;
+      margin: 0 0 0 .5rem;
     }
-    .antiscroll-challenge[hidden], .antiscroll-challenge [hidden] {
-      display: none !important;
-    }
-    .antiscroll-challenge p { margin: 0 0 .75rem; }
+    .antiscroll-challenge[hidden], .antiscroll-challenge [hidden] { display: none !important; }
+    .antiscroll-challenge p { margin: 0; }
     .antiscroll-challenge .challenge-primary {
-      background: light-dark(#315946, #a5caac);
-      color: light-dark(#fff, #1c3224);
-      border-color: transparent;
-      font-weight: 600;
+      background: var(--accent); color: #000; border-color: transparent; font-weight: 600;
     }
-    .antiscroll-challenge .challenge-primary:hover {
-      background: light-dark(#274837, #b6d5bc);
-    }
-    .antiscroll-challenge button:disabled {
-      cursor: default;
-      opacity: .55;
-    }
+    .antiscroll-challenge .challenge-primary:hover { background: #f8e3dd; }
+    .antiscroll-challenge button:disabled { cursor: default; opacity: .55; }
     .antiscroll-challenge .challenge-timer {
+      color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 600;
+    }
+    .antiscroll-challenge .challenge-instructions {
+      margin: .35rem 0 .7rem; color: var(--muted); font-size: .9rem;
+    }
+    .antiscroll-challenge .challenge-stats {
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem 1rem;
+      margin: .5rem 0; color: var(--muted); font-size: .85rem;
       font-variant-numeric: tabular-nums;
-      font-weight: 600;
     }
     .antiscroll-challenge .challenge-prompt {
-      padding: .85rem;
-      margin-bottom: .75rem;
-      border-radius: 8px;
-      background: light-dark(#eeece6, #303830);
-      color: light-dark(#5a635a, #c1c5bf);
-      font: 1rem/1.8 ui-monospace, monospace;
-      overflow: auto;
-      max-height: clamp(5rem, 30vh, 12rem);
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
+      --tape-size: clamp(1.65rem, 7vw, 5rem);
+      position: relative; isolation: isolate; overflow: hidden; box-sizing: border-box;
+      width: 100%; height: 1.65em; margin-inline: auto; border-radius: .2em;
+      background: #000; color: #665957; font-family: 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
+      font-size: var(--tape-size); font-weight: 400; line-height: 1.3;
     }
-    .antiscroll-challenge .challenge-correct {
-      color: light-dark(#245239, #b3d7b9);
-      font-weight: 650;
+    .antiscroll-challenge .challenge-track {
+      position: absolute; top: 0; bottom: 0; left: 50%; display: flex; align-items: center;
+      width: max-content; white-space: pre; pointer-events: none;
+      transform: translate3d(0, 0, 0); transition: transform 120ms ease-out;
+      will-change: transform;
     }
-    .antiscroll-challenge .challenge-error {
-      color: light-dark(#a0232e, #ff9d9f);
-      text-decoration: underline;
-      text-decoration-thickness: 2px;
+    .antiscroll-challenge .challenge-track > span { position: relative; }
+    .antiscroll-challenge .challenge-current:not(.challenge-correct):not(.challenge-error) { color: #f0d3c9; }
+    .antiscroll-challenge .challenge-correct { color: #fff; }
+    .antiscroll-challenge .challenge-error { color: #bd4141; }
+    .antiscroll-challenge .challenge-extra { color: #883434; }
+    .antiscroll-challenge .challenge-track > .challenge-extra-text { position: static; display: flex; }
+    .antiscroll-challenge .challenge-caret {
+      position: absolute; z-index: 1; left: 50%; bottom: .12em; width: .58em; height: .07em;
+      transform: translateX(-50%); border-radius: 999px; background: #f0d3c9; pointer-events: none;
     }
-    .antiscroll-challenge .challenge-current {
-      background: light-dark(#d5dfd2, #536855);
-      outline: 1px solid light-dark(#64806a, #b3d7b9);
-      border-radius: 2px;
+    .antiscroll-challenge .challenge-input {
+      position: absolute; inset: 0; z-index: 2; box-sizing: border-box;
+      width: 100%; height: 100%; opacity: 0; cursor: text;
+      font-size: 16px;
     }
-    .antiscroll-challenge label {
-      display: block;
-      margin-bottom: .35rem;
-      font-weight: 600;
+    .antiscroll-challenge .challenge-keyboard {
+      display: grid; gap: .22rem; margin: .65rem 0; user-select: none;
     }
-    .antiscroll-challenge textarea {
-      box-sizing: border-box;
-      width: 100%;
-      min-height: 4rem;
-      resize: vertical;
-      padding: .7rem;
-      border-radius: 6px;
-      border: 1px solid currentColor;
-      background: transparent;
-      color: inherit;
-      font: 1rem/1.5 ui-monospace, monospace;
+    .antiscroll-challenge .challenge-key-row {
+      display: flex; justify-content: center; gap: .2rem;
     }
+    .antiscroll-challenge .challenge-key {
+      display: grid; place-items: center; flex: 0 1 1.8rem; min-width: 0;
+      height: 1.65rem; border: 1px solid #4c4441; border-radius: .25rem;
+      background: #343231; color: #b9aaa6; font-size: .8rem; line-height: 1;
+    }
+    .antiscroll-challenge .challenge-key.challenge-space { flex-basis: 8rem; }
+    .antiscroll-challenge .challenge-key.challenge-pressed {
+      animation: challenge-key-react 140ms ease-out;
+    }
+    .antiscroll-challenge .challenge-key.challenge-wrong { animation-name: challenge-key-wrong; }
+    .antiscroll-challenge .challenge-key.challenge-alternate { animation-name: challenge-key-react-alternate; }
+    .antiscroll-challenge .challenge-key.challenge-alternate.challenge-wrong { animation-name: challenge-key-wrong-alternate; }
+    @keyframes challenge-key-react {
+      from { background: #f0d3c9; color: #000; }
+    }
+    @keyframes challenge-key-wrong {
+      from { background: #883434; color: #fff; }
+    }
+    @keyframes challenge-key-react-alternate {
+      from { background: #f0d3c9; color: #000; }
+    }
+    @keyframes challenge-key-wrong-alternate {
+      from { background: #883434; color: #fff; }
+    }
+    .antiscroll-challenge .challenge-warning {
+      color: #f0d3c9; font-size: .85rem; margin: .35rem 0;
+    }
+    .antiscroll-challenge .challenge-warnings { min-height: 1.25rem; }
     .antiscroll-challenge .challenge-actions {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: .5rem;
+      display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .5rem;
     }
-    .antiscroll-challenge .challenge-feedback {
-      font-size: .9rem;
-      min-height: 1.35em;
-    }
+    .antiscroll-challenge .challenge-feedback { font-size: .9rem; min-height: 1.35em; }
     .antiscroll-challenge .challenge-sr-only {
-      position: absolute;
-      clip-path: inset(50%);
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      white-space: nowrap;
+      position: absolute; clip-path: inset(50%); width: 1px; height: 1px;
+      overflow: hidden; white-space: nowrap;
+    }
+    @media (max-width: 420px) {
+      .antiscroll-challenge:not(.challenge-active) { margin: .5rem 0 0; }
+      .antiscroll-challenge .challenge-key-row { gap: .12rem; }
+      .antiscroll-challenge .challenge-key { height: 1.45rem; font-size: .72rem; }
+    }
+    @media (max-height: 800px) {
+      .antiscroll-challenge.challenge-active { margin-top: .65rem; }
+      .antiscroll-challenge .challenge-keyboard { margin: .4rem 0; gap: .12rem; }
+      .antiscroll-challenge .challenge-key { height: 1.35rem; }
+      .antiscroll-challenge .challenge-instructions { margin: .2rem 0 .35rem; }
+      .antiscroll-challenge .challenge-prompt { --tape-size: clamp(1.5rem, 6.5vw, 3.5rem); }
+    }
+    @media (max-height: 620px) {
+      .antiscroll-challenge .challenge-prompt { --tape-size: clamp(1.35rem, 6.5vw, 3.5rem); }
+      .antiscroll-challenge .challenge-keyboard { gap: .08rem; margin: .25rem 0; }
+      .antiscroll-challenge .challenge-key { height: 1.05rem; font-size: .65rem; }
+      .antiscroll-challenge .challenge-stats { margin: .25rem 0; }
+    }
+    @media (max-height: 480px) and (min-width: 720px) {
+      .antiscroll-challenge .challenge-details {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        align-items: center;
+        gap: .2rem .65rem;
+      }
+      .antiscroll-challenge .challenge-instructions,
+      .antiscroll-challenge .challenge-stats { margin: 0; }
+      .antiscroll-challenge .challenge-prompt,
+      .antiscroll-challenge .challenge-keyboard,
+      .antiscroll-challenge .challenge-warnings { grid-column: 1 / -1; }
+      .antiscroll-challenge .challenge-feedback { grid-column: 1 / 3; }
+      .antiscroll-challenge .challenge-actions {
+        grid-column: 3;
+        justify-content: flex-end;
+        margin-top: 0;
+      }
     }
   `;
 
@@ -105,8 +149,8 @@
   }
 
   function validChallenge(value) {
-    return typeof value?.id === "string" && value.id.length > 0 &&
-      Number.isSafeInteger(value.readyAt) && Number.isSafeInteger(value.wordCount) &&
+    return typeof value?.id === "string" && value.id.length > 0
+      && Number.isSafeInteger(value.readyAt) && Number.isSafeInteger(value.wordCount) &&
       typeof value.prompt === "string" && /^[a-z]+(?: [a-z]+)*$/.test(value.prompt) &&
       value.prompt.split(" ").length === value.wordCount;
   }
@@ -120,29 +164,57 @@
     const container = element("div", "antiscroll-challenge");
     container.hidden = true;
     const continueButton = button("Continue anyway", true);
-    const details = element("div");
+    const details = element("div", "challenge-details");
     details.hidden = true;
-
     const timer = element("p", "challenge-timer");
     timer.setAttribute("role", "timer");
     timer.setAttribute("aria-live", "off");
-    const instructions = element("p", "", "Type the words in order, with one space between them.");
+    const instructions = element("p", "challenge-instructions", "Type the words in order, with one space between them.");
+    const stats = element("div", "challenge-stats");
+    const progress = element("span", "", "0 words");
+    const accuracy = element("span", "", "100% accuracy");
+    stats.append(progress, accuracy);
+
     const prompt = element("div", "challenge-prompt");
-    prompt.setAttribute("aria-hidden", "true");
+    const track = element("div", "challenge-track");
+    const extraText = element("span", "challenge-extra-text");
+    track.setAttribute("aria-hidden", "true");
+    const caret = element("div", "challenge-caret");
+    caret.setAttribute("aria-hidden", "true");
     const accessiblePrompt = element("p", "challenge-sr-only");
     accessiblePrompt.id = "antiscroll-typing-prompt";
-
-    const label = element("label", "", "Type the words");
-    const input = element("textarea");
+    const input = element("input", "challenge-input");
+    input.type = "text";
     input.id = "antiscroll-typing-input";
-    label.htmlFor = input.id;
+    input.setAttribute("aria-label", "Type the words");
     input.setAttribute("aria-describedby", accessiblePrompt.id);
     input.setAttribute("autocomplete", "off");
     input.setAttribute("autocorrect", "off");
     input.setAttribute("autocapitalize", "off");
     input.spellcheck = false;
-    input.rows = 2;
+    prompt.append(track, caret, input);
 
+    const keyboard = element("div", "challenge-keyboard");
+    keyboard.setAttribute("aria-hidden", "true");
+    const keys = new Map();
+    for (const row of ["qwertyuiop[]", "asdfghjkl;'", "zxcvbnm,./", " "]) {
+      const line = element("div", "challenge-key-row");
+      for (const letter of row) {
+        const key = element("span", letter === " " ? "challenge-key challenge-space" : "challenge-key",
+          letter === " " ? "space" : letter);
+        key.addEventListener("animationend", () => {
+          if (pressedKey === key) clearPressed();
+        });
+        keys.set(letter, key);
+        line.append(key);
+      }
+      keyboard.append(line);
+    }
+    const capsWarning = element("p", "challenge-warning", "Caps Lock is on.");
+    const focusWarning = element("p", "challenge-warning", "Typing field is out of focus.");
+    capsWarning.hidden = focusWarning.hidden = true;
+    const warnings = element("div", "challenge-warnings");
+    warnings.append(capsWarning, focusWarning);
     const feedback = element("p", "challenge-feedback");
     feedback.setAttribute("role", "status");
     const actions = element("div", "challenge-actions");
@@ -150,7 +222,7 @@
     startButton.disabled = true;
     const cancelButton = button("Cancel");
     actions.append(startButton, cancelButton);
-    details.append(timer, instructions, prompt, accessiblePrompt, label, input, feedback, actions);
+    details.append(timer, instructions, stats, prompt, accessiblePrompt, keyboard, warnings, feedback, actions);
     const error = element("p", "challenge-feedback");
     error.setAttribute("role", "status");
     error.hidden = true;
@@ -162,13 +234,19 @@
     let generation = 0;
     let interval = null;
     let characters = [];
+    let extraCharacters = [];
+    let centers = [];
+    let widths = [];
+    let currentCharacter = null;
+    let pressedKey = null;
     let busy = false;
     let composing = false;
     let typedText = "";
+    let correctCount = 0;
+    let firstMismatch = Infinity;
+    let wordEnds = [];
 
     function cancelRemotely(id) {
-      // Cancellation also happens on lifecycle changes where sending a message
-      // may fail. The background still invalidates the document on navigation.
       try {
         Promise.resolve(callbacks.cancel(id)).catch(() => {});
       } catch {
@@ -176,22 +254,38 @@
       }
     }
 
+    function clearPressed() {
+      pressedKey?.classList.remove("challenge-pressed", "challenge-wrong", "challenge-alternate");
+      pressedKey = null;
+    }
+
     function reset(cancel = true) {
       generation++;
       if (cancel && current) cancelRemotely(current.id);
+      window.removeEventListener("resize", measureTrack);
       current = null;
       clearInterval(interval);
       interval = null;
-      busy = false;
-      composing = false;
+      busy = composing = false;
       typedText = "";
+      correctCount = 0;
+      firstMismatch = Infinity;
+      wordEnds = [];
       input.value = "";
       input.disabled = false;
       cancelButton.disabled = false;
       characters = [];
-      prompt.replaceChildren();
+      extraCharacters = [];
+      extraText.replaceChildren();
+      centers = [];
+      widths = [];
+      currentCharacter = null;
+      clearPressed();
+      track.replaceChildren();
+      track.style.transform = "translate3d(0, 0, 0)";
       accessiblePrompt.textContent = "";
       feedback.textContent = "";
+      capsWarning.hidden = focusWarning.hidden = true;
       startButton.disabled = true;
       details.hidden = true;
       container.classList.remove("challenge-active");
@@ -214,17 +308,18 @@
 
     function updateTime() {
       if (!current) return;
-      const now = Date.now();
-      const remaining = Math.max(0, Math.ceil((current.readyAt - now) / 1000));
+      const remaining = Math.max(0, Math.ceil((current.readyAt - Date.now()) / 1000));
       const nextTimer = remaining ? `Wait ${remaining} ${remaining === 1 ? "second" : "seconds"}` : "Wait complete";
       if (timer.textContent !== nextTimer) timer.textContent = nextTimer;
-
-      const typed = !composing && typedText === input.value &&
-        AntiScrollChallenge.matchesText(current, typedText);
+      const typed = !composing && typedText === input.value && AntiScrollChallenge.matchesText(current, typedText);
       startButton.disabled = busy || !typed || remaining > 0;
       let nextFeedback = "Keep typing.";
       if (typed) {
         nextFeedback = remaining ? "Typing complete. Finish waiting." : "Ready to start browsing.";
+      } else if (typedText.length > current.prompt.length) {
+        nextFeedback = typedText.startsWith(current.prompt)
+          ? "Remove the extra text at the end."
+          : "Correct the highlighted characters and remove the extra text.";
       } else if (!current.prompt.startsWith(typedText)) {
         nextFeedback = "Correct the highlighted characters.";
       } else if (!remaining) {
@@ -233,30 +328,99 @@
       if (feedback.textContent !== nextFeedback) feedback.textContent = nextFeedback;
     }
 
-    function updateCharacters() {
+    function updateStats() {
+      const prefix = Math.min(typedText.length, firstMismatch);
+      let low = 0;
+      let high = wordEnds.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (wordEnds[middle] <= prefix) low = middle + 1;
+        else high = middle;
+      }
+      const completed = low;
+      const percent = typedText.length ? Math.round(correctCount / typedText.length * 100) : 100;
+      const progressText = `${completed} / ${current.wordCount} words`;
+      const accuracyText = `${percent}% accuracy`;
+      if (progress.textContent !== progressText) progress.textContent = progressText;
+      if (accuracy.textContent !== accuracyText) accuracy.textContent = accuracyText;
+    }
+
+    // Measure only when the prompt or font size changes. Keystrokes reuse these
+    // positions and move the tape with a compositor transform.
+    function measureTrack() {
       if (!current) return;
-      const typed = typedText;
-      for (let index = 0; index < characters.length; index++) {
+      const allCharacters = [...characters, ...extraCharacters];
+      widths = allCharacters.map(character => character.offsetWidth);
+      centers = allCharacters.map((character, index) => character.offsetLeft + widths[index] / 2);
+      if (allCharacters.length) {
+        const last = allCharacters[allCharacters.length - 1];
+        centers.push(last.offsetLeft + last.offsetWidth + last.offsetWidth / 2);
+        widths.push(last.offsetWidth);
+      }
+      updateCursor();
+    }
+
+    function updateCursor() {
+      if (!current) return;
+      const index = Math.min(input.selectionStart ?? typedText.length, characters.length + extraCharacters.length);
+      const marker = characters[index] ?? extraCharacters[index - characters.length] ?? null;
+      if (currentCharacter !== marker) {
+        currentCharacter?.classList.remove("challenge-current");
+        marker?.classList.add("challenge-current");
+        currentCharacter = marker;
+      }
+      if (centers[index] !== undefined) track.style.transform = `translate3d(${-centers[index]}px, 0, 0)`;
+      if (widths[index]) caret.style.width = `${widths[index]}px`;
+    }
+
+    function updateCharacters(previous = "") {
+      if (!current) return;
+      // Appending and deleting update only the changed characters. Native
+      // string comparisons identify the common prefix before a correction.
+      let first;
+      if (typedText.startsWith(previous)) first = previous.length;
+      else if (previous.startsWith(typedText)) first = typedText.length;
+      else {
+        first = 0;
+        while (first < previous.length && first < typedText.length && previous[first] === typedText[first]) first++;
+      }
+      const end = Math.max(previous.length, typedText.length);
+      for (let index = first; index < end; index++) {
+        if (index < previous.length && previous[index] === current.prompt[index]) correctCount--;
+        if (index < typedText.length && typedText[index] === current.prompt[index]) correctCount++;
         const character = characters[index];
-        character.classList.toggle("challenge-correct", index < typed.length && typed[index] === current.prompt[index]);
-        character.classList.toggle("challenge-error", index < typed.length && typed[index] !== current.prompt[index]);
-        character.classList.toggle("challenge-current", index === typed.length);
+        if (!character) continue;
+        character.classList.toggle("challenge-correct", index < typedText.length && typedText[index] === current.prompt[index]);
+        character.classList.toggle("challenge-error", index < typedText.length && typedText[index] !== current.prompt[index]);
       }
-      const next = characters[Math.min(typed.length, characters.length - 1)];
-      if (next) {
-        const bounds = prompt.getBoundingClientRect();
-        const position = next.getBoundingClientRect();
-        if (position.bottom > bounds.bottom - 8) {
-          prompt.scrollTop += position.bottom - bounds.bottom + 8;
-        } else if (position.top < bounds.top + 8) {
-          prompt.scrollTop -= bounds.top - position.top + 8;
-        }
+      if (first <= firstMismatch) {
+        let index = first;
+        while (index < typedText.length && typedText[index] === current.prompt[index]) index++;
+        firstMismatch = index < typedText.length ? index : Infinity;
       }
+      const extra = typedText.slice(characters.length);
+      if (extra !== previous.slice(characters.length)) {
+        const fragment = document.createDocumentFragment();
+        extraCharacters = Array.from(extra, letter => {
+          const character = element("span", "challenge-extra", letter);
+          fragment.append(character);
+          return character;
+        });
+        extraText.replaceChildren(fragment);
+        measureTrack();
+      }
+      updateCursor();
+      updateStats();
       updateTime();
     }
 
     function display(challenge) {
       current = challenge;
+      wordEnds = [];
+      for (let i = 0; i < challenge.prompt.length; i++) {
+        if (challenge.prompt[i] === " ") wordEnds.push(i + 1);
+      }
+      wordEnds.push(challenge.prompt.length);
       container.classList.add("challenge-active");
       continueButton.hidden = true;
       details.hidden = false;
@@ -267,9 +431,12 @@
         fragment.append(character);
         return character;
       });
-      prompt.replaceChildren(fragment);
+      track.replaceChildren(fragment);
+      track.append(extraText);
       input.maxLength = challenge.prompt.length + 20;
+      measureTrack();
       updateCharacters();
+      window.addEventListener("resize", measureTrack);
       interval = setInterval(updateTime, 200);
       input.focus();
     }
@@ -337,10 +504,40 @@
       if (event.inputType?.startsWith("insertFromPaste") || event.inputType === "insertFromDrop") {
         event.preventDefault();
       } else if (!event.isTrusted || input.value !== typedText) {
-        // A changed value must first come from actual input in the field.
         event.preventDefault();
         input.value = typedText;
       }
+    });
+    // The tape is a visual view of the input. Keep native keyboard selection
+    // and correction, and leave Tab free for moving between controls.
+    input.addEventListener("pointerdown", event => {
+      event.preventDefault();
+      input.focus();
+    });
+    input.addEventListener("keydown", event => {
+      if (!event.isTrusted) return;
+      capsWarning.hidden = !event.getModifierState?.("CapsLock");
+      const previousKey = pressedKey;
+      const previousAlternate = previousKey?.classList.contains("challenge-alternate");
+      clearPressed();
+      const key = keys.get(event.key?.toLowerCase());
+      if (key && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        // Alternate identical animation names to restart a repeated key flash
+        // without synchronously flushing the browser's layout.
+        pressedKey = key;
+        key.classList.add("challenge-pressed");
+        if (key === previousKey && !previousAlternate) key.classList.add("challenge-alternate");
+        if (event.key !== current?.prompt[input.selectionStart]) key.classList.add("challenge-wrong");
+      }
+    });
+    input.addEventListener("keyup", event => {
+      if (!event.isTrusted) return;
+      capsWarning.hidden = !event.getModifierState?.("CapsLock");
+    });
+    input.addEventListener("focus", () => { focusWarning.hidden = true; });
+    input.addEventListener("blur", () => {
+      if (current) focusWarning.hidden = false;
+      clearPressed();
     });
     input.addEventListener("compositionstart", event => {
       if (!event.isTrusted) return;
@@ -350,17 +547,22 @@
     input.addEventListener("compositionend", event => {
       if (!event.isTrusted) return;
       composing = false;
+      const previous = typedText;
       typedText = input.value;
-      updateCharacters();
+      updateCharacters(previous);
     });
     input.addEventListener("input", event => {
       if (!event.isTrusted) {
         input.value = typedText;
         return;
       }
+      const previous = typedText;
       typedText = input.value;
-      updateCharacters();
+      updateCharacters(previous);
     });
+    input.addEventListener("selectionchange", updateCursor);
+
+    container.addEventListener("antiscroll-font-ready", measureTrack);
 
     return Object.freeze({ reset, setAvailable });
   }
