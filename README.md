@@ -36,9 +36,13 @@ See [AGENTS.md](AGENTS.md#live-unread-signal-test) for measurements and the exac
 
 ## Development
 
+For local use, follow [INSTALL.md](INSTALL.md). The remaining authenticated acceptance controls are collected in [LIVE_TESTING.md](LIVE_TESTING.md) for a later session.
+
 AntiScroll is an installable Firefox Manifest V2 extension. Its top-level content script and user-origin stylesheet run at `document_start` to cover Instagram before the feed renders. Permissions are limited to Instagram host access, passive response observation, local storage, alarms and browser navigation events. The stable Gecko ID is `antiscroll@local`.
 
-The development implementation includes shared DM authorization and deadlines, guarded inbox and conversation routes, the timed typing challenge and a local settings page. Unresolved initial unread status enters a single grace-length temporary DM session after three seconds of checking. Unknown status cannot renew that session after it expires. The initial global zero marker, confirmed outgoing/incoming activity within zero-unread conversations, and actual shared-media viewer provenance still require live Instagram validation. Shared-media links without verified provenance remain gated.
+The development implementation includes shared DM authorization and deadlines within each Firefox cookie store, guarded inbox and conversation routes, the timed typing challenge and a local settings page. Separate browser containers have independent authorization, and private-window authorization stays in memory. Switching Instagram accounts within the same cookie store has no verified detection marker yet. Unresolved initial unread status enters a single grace-length temporary DM session after three seconds of checking. Unknown status cannot renew that session after it expires. Exact media links inside conversation articles are supported by the route guard, with synthetic verification. Instagram's observed anchorless previews and same-URL viewers, the initial global zero marker, and confirmed outgoing/incoming activity within zero-unread conversations still require live validation. Shared-media links without verified provenance remain gated.
+
+When upgrading from the earlier shared-authorization development build, previous grants are revoked because they lack a cookie-store identity. Your friction settings are preserved.
 
 ### Load a temporary add-on in Zen
 
@@ -48,7 +52,17 @@ The development implementation includes shared DM authorization and deadlines, g
 
 Temporary add-ons are for local development and are removed when the browser restarts. Load the temporary add-on, then open or reload a logged-in Instagram tab on either supported origin. The AntiScroll pause screen should appear before Instagram content. **Leave Instagram** navigates to a blank page. **Continue anyway** opens a local typing and waiting challenge when browsing is gated. Reload the add-on after extension edits, then reload Instagram to run updated document-start files.
 
-Use AntiScroll's Preferences or Options from `about:addons` to configure the three durations (whole seconds from 1 to 3,600) and typing length. Settings apply to new access windows and challenges. Optional anonymous diagnostics are off by default and report detector/state timings in the extension console. All settings and authorization metadata are stored locally.
+The pause screen uses a black and peach palette and a smoothed cursor-following particle globe. The typing challenge uses a center-anchored single-line tape, an underline caret, locally bundled Montserrat, live accuracy and word progress, and a reactive QWERTY keyboard. The layout adapts to narrow and short split panes. Complete the words and wait for the countdown before selecting **Start browsing**.
+
+### Build an unsigned local beta archive
+
+From PowerShell in the repository, run `node scripts/package.mjs`. It verifies the manifest version and every local manifest/options-page reference, then creates `dist/AntiScroll-v<VERSION>-beta.zip`. The archive is allowlisted to production extension files; tests, temporary browser profiles, diagnostic probes, and repository documentation are not included. Run `node scripts/package.mjs --check` to perform the same checks without creating an archive. You can choose another archive location with `node scripts/package.mjs --out C:\path\to\AntiScroll-beta.zip`.
+
+To try the archive locally, extract it to a folder, open `about:debugging#/runtime/this-firefox` in Zen, choose **Load Temporary Add-on...**, and select the extracted `manifest.json`. Temporary installation is unsigned and lasts only until Zen restarts. This workflow does not sign or submit the add-on.
+
+This is a development beta. Initial global zero-unread readiness is not verified, so unknown status uses a bounded temporary DM-only fallback. Shared-media provenance and message activity resets still need live validation; see the limitations above and the acceptance checklist in [AGENTS.md](AGENTS.md). The synthetic Zen smoke test does not establish authenticated Instagram behavior.
+
+Use AntiScroll's Preferences or Options from `about:addons` to configure the three durations (whole seconds from 1 to 3,600) and typing length. Settings apply to new access windows and challenges. Optional anonymous diagnostics are off by default and report detector/state timings in the extension console. Settings and authorization metadata stay local; AntiScroll does not transmit collected data. The manifest declares Firefox's `none` data-collection category.
 
 Run the repository checks from the project directory with Node.js installed:
 

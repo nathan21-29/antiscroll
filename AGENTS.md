@@ -83,6 +83,15 @@ In four zero-unread runs the native badge query completed at approximately 1,456
 
 See [ROADMAP.md](ROADMAP.md#2-build-the-unread-detector) for implementation details and additional validation scenarios.
 
+### Follow-up live controls (December 27, 2026)
+
+The user supplied anonymous output from a temporary observer-only add-on, with test DMs sent from the alternate account. The observer used the production badge parser and passive stream adapter with a test-only additional operation allowlist. The normal production grant controller was not involved in these measurements.
+
+- `useIGDSystemFolderUnreadThreadCountQuery` was observed ten times in five pairs. Within each pair one response exposed an empty `threads_by_folder.edges` array shape and one exposed thread rows with marked flags, timestamps, read receipts and mute flags. No recognized aggregate unread count or own-viewer identity was present in the sanitized summaries. Coverage was unresolved. Do not add this operation to the production classifier or treat its completion as authoritative zero on this evidence.
+- Badge arrival led the title by 8 ms and 7 ms in two controls. On an unread reload, the anchor was empty at 587 ms and showed one unread at 1,659 ms, a 1,072 ms false-zero interval. A partial badge-query result had arrived at 1,003 ms.
+- After reading the first DM, an empty badge was classified unknown, with the title clearing 4 ms later. The second control began on the direct inbox route and included a separate initialized thread document that observed positive-to-zero, again 4 ms before the title. This confirms the live same-initialization zero path while highlighting the ambiguity of new route/document placeholders.
+- An authoritative initial global zero marker remains unverified. Keep the bounded unknown fallback. The separate integrated synthetic Zen regression measured 2 ms from badge mutation to reveal, while an actual production authenticated access-latency measurement remains pending.
+
 ## Verification
 
 - In Zen, open Instagram with zero unread DMs. The first visible experience must be the gate, without a flash of the home feed, including on cold loads, reloads and slow connections.
