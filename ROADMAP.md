@@ -1,8 +1,164 @@
 # AntiScroll implementation roadmap
 
-This is the implementation guide for future CLI sessions. The README defines product behavior and AGENTS.md defines engineering constraints and measured evidence. The repository began with documentation only. Implement in phases, with each phase independently reviewable. Paths and function names below are suggestions.
+README.md defines product behavior. AGENTS.md contains engineering constraints and live signal evidence. Read the current work below first. Completed checkpoints and original technical specifications are in the archive at the end.
 
-## Implementation tracker
+## Current status
+
+### Globe draw optimization — 0.020 ms CPU target
+
+The user requests continued globe draw optimization toward 0.020 ms and requires all existing tests to stay intact. Baseline normal-motion Zen 1.28b reproduced 121 callbacks/draws, 0.100 ms CPU p95, 0.320 ms maximum, 60.00 FPS equivalent submissions, 16.68 ms p99 interval and 59.95 FPS equivalent 1% low. All 219 Node tests and the full Zen smoke passed before the normal WebGL changes. The existing timing measures the entire animation callback, including cursor work and test instrumentation. GPU execution and presentation remain separate and unmeasured.
+
+Research and independent Luna review: the renderer already uses one interleaved static vertex buffer and one point draw. [MDN WebGL practices](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices) and [Gecko's WebGL client](https://github.com/mozilla/gecko-dev/blob/master/dom/canvas/ClientWebGLContext.cpp) support minimizing calls and avoiding synchronous GPU queries. The [WebGL specification](https://registry.khronos.org/webgl/specs/latest/1.0/) clears an unpreserved drawing buffer after presentation, so retain explicit clearing to avoid accumulated transparent particles when presentation is skipped.
+
+Implemented cached per-episode animation visibility, a native close fallback, static CSS centering, unchanged-size canvas reuse, precomputed draw gap and a fast path for ordinary refresh intervals. The vertex shader uses clip-space w for the existing perspective projection. An independently implemented 2D fallback uses preallocated ordered brightness buckets, eliminating eight full particle scans per draw while preserving point order and the existing 12,000 particles. Its isolated Node no-op-canvas comparison showed a modest and variable benefit; all 16 unchanged glow tests passed for that change. Next: verify the integrated hot path and compare normal-motion browser timings with the unchanged baseline; review visual placement, lifecycle and fallback; run all existing checks and rebuild the local archive.
+
+Independent review passed all 16 unchanged glow tests. A disposable Zen page-world WebGL probe confirmed the context and measured the baseline at 0.060 ms idle callback p95 and 0.100 ms flick callback p95; the candidate measured 0.060/0.080 ms. All variants measured 0.020 ms p95 for the draw subsection and 0.040 ms p95 for the transform subsection. Prebinding WebGL methods showed no additional p95 benefit, so direct calls are retained. The probe used nested timing instrumentation in a page world, unlike the integrated content-script test. GPU and display time are not included. Next: investigate short cursor transform serialization and event-path cost, then run the integrated unchanged benchmarks.
+
+The second candidate caches viewport dimensions at activation and resize, avoids square root work inside the center dead zone, and serializes translations to 0.001 CSS pixel precision. Interleaved A/B/B/A Zen runs found no consistent new callback p95 improvement (all idle 0.060 ms, flick 0.080–0.100 ms). One candidate transform p95 was 0.020 ms versus 0.040 ms in both previous-candidate runs. A separate 10,000-event synthetic dispatch benchmark favored the new candidate (0.00172–0.00180 ms/event median versus 0.00188–0.00226 ms/event, including event construction and dispatch). Retain the lighter input path. The draw subsection remained 0.020 ms p95 in all runs; GPU timer queries were unavailable in the disposable Zen context.
+
+The fallback reviewer retained an equivalent conditional brightness clamp after a separate no-op-canvas projection benchmark measured 0.128 ms median versus 0.164–0.165 ms for the prior ordered-bucket version (250 draws per alternating round). Full rectangle order, positions, sizes and colors matched across 20 poses. Extra packed-bin arrays and precalculated dot-size storage did not demonstrate a benefit and were omitted. Added idempotent animation reset, context-loss redraw scheduling and narrowly observed the gate dialog's `open` attribute to preserve stop behavior without per-frame DOM getters. Next: verify the final source against all unchanged tests, run normal-motion and reduced-motion isolated Zen controls, rebuild and verify the archive.
+
+All 219 unchanged Node tests and the first integrated normal-motion Zen run passed. The integrated globe measured 123 callbacks/draws, 0.100 ms CPU p95, 0.420 ms maximum, 60.00 FPS, 16.68 ms p99 and 59.95 FPS equivalent 1% low. The user now explicitly requires preserving the 1% low and avoiding worse tail latency. The measured submission cadence matches the baseline, but one maximum CPU sample was higher than the baseline's 0.320 ms. Continue repeated tail-focused A/B testing before release. Hoisted invariant thresholds and replaced typed-array iterator scans with indexed scans in the periodic cadence analysis, preserving sorted order, exact arithmetic and window decisions. Next: compare tails under repeated cursor motion, verify periodic window cost and rerun the integrated benchmark.
+
+Repeated disposable Zen page-world tail probes (two 3-second rounds per variant after warmup) held all six runs at 59.952 FPS equivalent 1% low, 16.68 ms draw-interval p99 and 16.68 ms maximum interval. The first candidate's callback p99 was 0.100–0.120 ms with 0.120–0.160 ms maximum. The viewport/rounded-transform candidate reached 0.300 ms p99 and 0.360 ms maximum in one round; its unrounded variant also reached 0.360 ms maximum. Despite the synthetic input-throughput benefit, revert the second pointer-path experiment and keep the first candidate's full-precision pointer path because the user prioritizes tail latency. The samples are short page-world measurements and do not establish a universal maximum.
+
+The cadence-window reviewer measured five alternating Node rounds per scenario. Window-closing observe p99 dropped from 0.0018–0.0027 to 0.0011–0.0019 ms at stable 90 Hz, from 0.0044–0.0058 to 0.0025–0.0034 ms at 360 Hz, and from 0.0038–0.0039 to 0.0026–0.0030 ms with mixed cadence. Resize decisions, scale and per-frame draw decisions matched exactly over 200,000 callbacks per scenario for both renderer modes. Cached sample views added no consistent benefit. Shader compilation now submits both shaders and linking before status queries, following [parallel compilation guidance](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#compile_shaders_and_link_programs_in_parallel), to avoid serial shader-compilation waits during idle initialization; startup impact remains unmeasured. Next: rerun unchanged focused/full Node and Zen normal-motion/reduced-motion checks, compare final tails and package.
+
+The final source passed all 219 Node tests, the 24-file package check, and independent code review. SHA-256 comparison against the beginning of this session confirmed all 20 existing test/fixture files are byte-for-byte identical. Final normal-motion Zen run one completed all integrated checks, measuring 122 callbacks/draws at 0.100 ms p95, 0.240 ms maximum, 60.00 FPS equivalent, 16.68 ms p99 interval and 59.95 FPS equivalent 1% low. Run two reproduced 0.100 ms p95 and 0.320 ms maximum across 123 callbacks/draws, with identical cadence and 1% lows; the remaining integrated checks are running. Both final CPU maxima matched or improved on the baseline's 0.320 ms in these short runs. The full callback target of 0.020 ms remains unmet, while the separately measured WebGL draw subsection reached it. Next: confirm run two completion, run reduced-motion verification, rebuild and byte-check the beta archive.
+
+Both final normal-motion runs and the reduced-motion run completed successfully, including responsive layouts, real pointer input, early gate, detector/authorization integration and shared expiry. The reduced-motion globe correctly remained non-rotating and recorded a single pointer animation callback at 0.300 ms; this is one sample, not a stable percentile estimate. Normal-motion synthetic badge-to-reveal measurements were 2.52 and 2.46 ms. Rebuilt `dist/AntiScroll-v0.1.0-beta.zip` (91,165 bytes, SHA-256 `457efc600a598d5de9c95c9d5daa958f17181afc5cbc566542d4dfa452d4a86a`), verified all 24 archive entries byte-for-byte against the production allowlist, and confirmed the whitespace check and disposable-profile cleanup. The retained renderer changes preserve measured 1% low and p99 submission interval, reduce periodic/fallback CPU work and leave the full-animation p95 at 0.100 ms on this fixture. No physical display or GPU-only timing has been established. Next: measure on normal authenticated Zen and representative modest hardware if further frame-presentation data is requested, then resume Stage 2 authenticated controls and the planned displacement work when available.
+
+### Unstable refresh cadence follow-up
+
+The user requests a 60 FPS default when delivered refresh timing looks unstable (including VRR). Keep the 90 FPS ceiling on stable cadence, use a time-gated 60 FPS ceiling after sustained irregularity and require several stable windows before recovery. Distinguish ordinary jitter and moderate whole-refresh misses from widely varying intervals; retain resolution-first adaptation for ordinary pressure and native-rate cursor tracking. Physical VRR behavior remains unverified. Next: implement cadence hysteresis, test irregular and changing refresh timestamps, then rerun isolated Zen and package.
+
+Implemented two unstable measurement windows to select the real-time-spaced 60 FPS ceiling and three stable windows to restore the usual ceiling. A newly steady refresh period must persist across two windows; an unconfirmed change that returns to the old rate counts as instability. Classify widespread non-whole-refresh deviations separately from moderate whole-refresh misses, so VRR-like variations alone retain full resolution and the established resolution-first pressure behavior remains. All 16 focused globe tests pass, including sustained variable refresh, no catch-up intervals, delayed recovery and a stable 90-to-180 Hz mode change. Actual VRR display and presentation remain unmeasured. Next: full Node suite, normal-motion Zen run and archive rebuild.
+
+All 219 Node tests, 24-file package check and whitespace check passed. Zen 1.28b's normal-motion submission benchmark recorded 121 draws/callbacks with 0.100 ms p95 and 0.300 ms maximum CPU time, 60.00 FPS equivalent average, 16.68 ms p99 and 59.95 FPS equivalent 1% low. The archive was rebuilt and all 24 entries verified byte-for-byte. The complete integrated Zen run exited successfully, including cursor tracking, all responsive layouts, typing, authorization and shared expiry; synthetic badge-to-reveal was 2.36 ms. Next: resume authenticated controls and the planned particle displacement work when requested. Real VRR hardware still needs presentation-level verification.
+
+### Benchmark hardware and headroom
+
+The user's desktop has a high-end Ryzen CPU (reported as 5950XT). Treat its local timing results as a fast-host baseline and aim for approximately 10× performance headroom when designing benchmarks. For example, a 0.100 ms CPU callback on this host corresponds to a planning budget of 1 ms on a hypothetical 10× slower execution path. Where practical, add controlled stress or throttled tests and report p95/p99 frame intervals and 1% lows. This factor is a design margin rather than a measured hardware speed ratio; real modest laptop iGPU performance, power and display presentation still require testing on representative hardware.
+
+### Globe cadence follow-up
+
+The user requests a 90 FPS globe draw ceiling and prioritizes consistent frame timing on thin-and-light iGPU laptops. Keep cursor smoothing on every browser animation callback. Use an integer display-cadence divisor when a stable callback period is known (for example 90 on 90 Hz, 60 on 120 Hz, 72 on 144 Hz). Use sustained callback misses as a local pressure proxy for reducing render resolution before selecting a 60 FPS ceiling; avoid rapid quality oscillation. Firefox's Battery Status API is unavailable to ordinary web content, so the extension will use observable pacing rather than battery state or extra permissions ([compatibility](https://web-platform-dx.github.io/web-features-explorer/features/battery/)). Actual GPU load, physical presentation and battery savings remain unmeasured. Next: implement, exercise simulated refresh rates and sustained versus isolated misses, and rerun Zen.
+
+Implemented a 90 FPS WebGL budget and 30 FPS fallback budget, whole-refresh draw divisors, time-based rotation and independent cursor callbacks. Calibrate after eight callback intervals and reassess approximately once per second; two consecutive windows with at least 10% missed refresh opportunities step resolution from 100% to 80%, then 65%, then cap at 60 FPS if pressure continues. Hold the lower tier until a new visible episode. The 13 focused globe tests pass, including ideal 60/90/120/144/165/180/240 Hz rates, 90 Hz jitter, no catch-up burst, cursor motion every callback and sustained/isolated pressure. Added a synthetic-only draw-submission timestamp probe for actual Zen cadence and 1% low estimates. Next: run full Node and isolated Zen with normal motion, then rebuild the beta.
+
+The first complete normal-motion Zen 1.28b run passed, including the responsive layouts and authorization integration. At its delivered 60 Hz cadence, 124 callbacks/draws measured 0.100 ms p95 CPU, 0.320 ms maximum CPU, 60.00 FPS equivalent submissions, 16.68 ms p99 interval and 59.95 FPS equivalent 1% low. Refined the startup jitter tolerance to avoid skipped 90 Hz draws even before calibration; the focused regression now requires all 270 jittered callbacks to draw, and 30 FPS fallback spacing is verified at 60/90/120 Hz. All 217 Node tests and the package check pass. Final normal-motion Zen rerun and package rebuild are next.
+
+Final pacing measurement repeated successfully in Zen: 123 callbacks/draws, 0.100 ms p95 CPU, 0.340 ms maximum CPU, 60.00 FPS equivalent draw submissions, 16.68 ms p99 and 59.95 FPS equivalent 1% low. These are submission timestamps, not GPU/display presentation timings. The complete final normal-motion smoke test exited successfully, including all responsive layouts, cursor tracking, typing and shared access expiry. Synthetic badge-to-reveal was 2.84 ms. The beta archive was rebuilt and all 24 entries match source byte-for-byte; syntax and whitespace checks pass. Next: resume authenticated Stage 2 controls below and optionally measure real display presentation, GPU utilization and battery draw on modest hardware.
+
+### Globe particle displacement (planned)
+
+- Make the particle globe react to cursor flicks. Nearby particles should briefly scatter away from the cursor, with stronger but bounded displacement for faster movement, then smoothly spring back into the rotating shell with damped recovery.
+- Favor a short, bounded history of cursor impulses evaluated in the existing WebGL vertex shader. Use the swept cursor path in globe-local coordinates so fast flicks interact with particles between pointer samples. Keep the static particle buffer and existing draw call, with no particle-to-particle physics or per-frame allocations. Skip interaction work when impulses have settled. Evaluate a lightweight equivalent for the Canvas 2D fallback.
+- Respect reduced motion, hidden-gate cleanup, the existing cursor parallax, adaptive draw cadence and resolution budget. Benchmark idle rotation and repeated fast flicks separately against the 0.100 ms CPU callback p95 target, and check frame pacing and GPU cost on integrated graphics where available.
+- Next: prototype displacement and recovery in `content/glow.js` after the cadence work, then verify fast flicks, direction, bounded displacement, full recovery, reduced motion, fallback and lifecycle in focused tests and isolated Zen. Performance impact remains unmeasured.
+
+### Globe performance follow-up
+
+The user wants the normal-motion globe CPU callback p95 back at 0.100 ms. The prior projected renderer measured 0.160 ms p95 and 0.380 ms maximum in 48 isolated Zen samples. Preserve the 12,000-point shell, perspective and display-rate WebGL rotation while simplifying the animation hot path. Next: implement the changes, run focused tests and repeat the normal-motion Zen measurement; GPU/presentation time is outside the existing CPU benchmark.
+
+Implemented shared CPU rotation coefficients (one sine/cosine pair per axis per frame), static CSS centering with a simpler per-frame translation, cached motion preference and direct rescheduling after an already-validated callback. All ten globe tests pass, including projected rotation and fallback, bounded tracking and refresh-rate-independent smoothing. The normal-motion isolated Zen run is underway.
+
+All 213 Node tests and the 24-file package check passed. The initial sandboxed Zen attempt could not connect to local WebDriver; the authorized local loopback rerun reached the actual browser and measured 48 callbacks at 0.100 ms p95, 0.360 ms maximum, on a 649px canvas. This meets the CPU p95 target in this sample (37.5% lower than the recorded 0.160 ms). The complete normal-motion isolated Zen regression exited successfully, including all five responsive blocked/challenge viewports, real cursor tracking, authorization, typing and shared expiry. Synthetic badge-to-reveal took 2.46 ms. The unsigned beta was rebuilt and its 24 archive entries match production source byte-for-byte. Diff whitespace check passed. Next: resume the Stage 2 authenticated controls below; repeat globe measurements on the user's normal graphics stack if GPU and display-level timings are requested.
+
+### December 30 implementation checkpoint
+
+The AntiScroll wordmark has moved out of the pause-screen introduction into the upper-left corner of the dialog, with smaller, muted typography. The challenge and pause screen share this placement. All 213 Node tests and the package manifest check passed. Zen smoke runs found vertical overflow at 1200×360 when the wordmark occupied a dedicated grid row; the short, wide challenge now reserves horizontal space for the corner label instead. The final isolated Zen smoke test passed, including corner placement at five viewport sizes and no outer scrolling at 600×720, 1200×360 and 960×540. The local beta archive was rebuilt. Authenticated acceptance remains the next action below.
+
+The pause screen now emphasizes Leave Instagram with the peach fill. Continue anyway uses a transparent background and border, with visible keyboard focus retained. All 213 Node tests and the isolated Zen smoke test passed. The beta archive was rebuilt and its 24 entries verified against source.
+
+Reference review found Zen's restrained controls and clear workspace separation, and Dia's short headings, explicit actions and privacy controls. The pause page retains its black/peach identity and existing layout, with consistent bundled Montserrat typography, clearer control states and restrained borders. No remote assets are needed.
+
+Task A preserves initialized badge evidence across a same-anchor SPA transition and retains a pending read through a bounded unknown interval. A verified zero starts grace once; expiry clears the pending read. Shared snapshots include grant durations captured at creation. The transition workstream passed 86 focused tests. The trusted click/read Zen fixture passed. Live authenticated confirmation remains pending, especially when Instagram replaces the badge anchor.
+
+Task C uses a translucent, vertically faded challenge band with a non-interactive blur layer and stable warning slots. Fourteen challenge tests passed. Task D styling loads the packaged font for the gate and challenge, improves control and text contrast, and applies matching typography to options. Ten options/package tests passed.
+
+Task B is integrated through a shared deadline-based pie and digital indicator for grace, temporary DMs and full browsing. Grant durations are captured in shared state. Five countdown tests and three controller integration scenarios passed in the focused run. Task E/F uses bounded center-relative pointer motion and a projected particle shell with WebGL and a 2D fallback. The legacy rotating CSS textures were removed. Ten globe tests passed.
+
+The full Node suite passed 213 tests. Isolated Zen 1.28b regressions passed in reduced and normal motion, including a trusted last-read click, draft preservation, foreground countdowns in both tabs, shared grace and full expiry. Synthetic badge-to-reveal timing was 2.84 ms in the final reduced-motion run and 2.64 ms in the normal-motion run. These measure the local fixture from DOM mutation to reveal. Visual previews were inspected at 600×720, 1200×360 and desktop dimensions. The compact keyboard was adjusted to fit the short split, and challenge layering was corrected to remove a visible hard edge. The normal-motion run recorded 48 animation callbacks with 0.160 ms p95 CPU time, excluding GPU/display time.
+
+The globe's synthetic Node benchmark measured shell initialization at 11.347 ms median and 11.919 ms p95, and fallback projection at 4.133 ms median and 4.306 ms p95 with a no-op canvas. These measurements exclude canvas rasterization, GPU execution and display presentation. The normal-motion Zen run exercises the actual canvas; authenticated Instagram behavior remains unverified.
+
+The unsigned local beta archive was rebuilt and all 24 entries verified byte-for-byte against the production allowlist. The package check and whitespace check passed. The last-unread lockout has a synthetic regression fix and remains unconfirmed in authenticated Instagram. Initial global zero, badge-less activity, anchorless media and same-store account switching remain unresolved.
+
+**Next action** — Run the user-assisted Stage 2 production-gate controls in LIVE_TESTING.md, focusing on the last-unread click and countdown across tabs. Record only anonymous observations. Continue the other authenticated controls listed below when the alternate account is available.
+
+## Current work — December 30 changes
+
+Implementation and synthetic verification are complete for A–G. Authenticated acceptance remains open as listed above and in the pending controls below. Preserve existing access rules, local-only processing, first-frame protection and responsive layouts.
+
+### Priority and critical path
+
+1. **P0 — Repair last-unread to grace transition (A).** Reproduce and fix authorization/detection first. This determines the deadline that the new countdown must display.
+2. **P1 — Shared countdown and progress display (B).** Build on verified deadline semantics from A; use the same component for DM grace and forced full browsing.
+3. **P1 — Stabilize challenge layout and backdrop (C).** Can run alongside A/B after checking the existing challenge DOM. Establish stable geometry before restyling controls.
+4. **P1 — Reference review and pause-page styling (D).** Review the two supplied sites first; apply the visual system to the stabilized challenge and pause layout. Font consistency can proceed independently.
+5. **P2 — Refine cursor parallax and globe rendering (E/F).** Measure the existing effect and prototype the sphere independently of authorization. Integrate after styling establishes the globe's placement. E and F share rendering code, so coordinate ownership of `content/glow.js`.
+6. **P0 release gate — Integrated verification (G).** Run focused tests during each task, then full Node and isolated Zen checks, visual inspection and package verification. Record remaining authenticated controls before declaring completion.
+
+### A — Grace period closes when the last unread DM is opened
+
+- Reproduce positive badge → open/read last conversation → empty badge with the same document, with inbox/thread navigation and in multiple tabs. Inspect `content/detection.js`, `content/observation-session.js`, `content/controller.js`, `authorization.js` and `shared/state.js` for the ordering of badge removal, unknown evidence, document/session replacement, route checks and shared snapshot delivery. The report is a symptom; the root cause is unverified.
+- Trace only anonymous state transitions, route categories and relative timing. Check whether an initialized positive is discarded as unknown before the zero event, whether replacing the anchor loses valid evidence, and whether route gating or stale cross-tab messages cover an otherwise valid grace grant. Do not infer initial zero from an empty placeholder or retain message/account identifiers.
+- Fix the narrowest proven cause. A verified last-positive-to-zero transition must atomically set `DM_GRACE` with `now + graceSeconds * 1000` in shared authorization. Prevent duplicate zero observations, reloads and tab switches from restarting the deadline. Preserve conservative unknown fallback, expiry and independent cookie-store isolation. Keep the current conversation and draft intact.
+- Add regression tests for event order permutations, anchor replacement, route transition, late unknown/positive messages, duplicate observations, expiry and two tabs. Extend isolated Zen fixtures for the actual click/read sequence. Live authenticated confirmation remains pending until tested with the alternate account; verify last-read grace, sending/receiving activity and no home-feed access.
+
+### B — Osu-style pie and digital countdown
+
+- Show remaining time during DM grace and forced full browsing, using the authoritative shared absolute deadline and the duration at grant creation. Determine how to present the indicator without obscuring native DMs or disrupting the current document. Keep temporary DM access clearly distinguished if it shares the timed presentation.
+- Implement a reusable local indicator with an SVG circle or CSS conic gradient filled as remaining time / total duration, clamped to 0–1. Match the existing palette and Montserrat; use tabular numerals in `mm:ss` (or hours when needed), round remaining seconds up, and expose an accessible text label without announcing every tick.
+- Derive display from `Date.now()` and the deadline, never decrement a counter. Update only while visible and timed, schedule at the required visual cadence, reconcile on visibility/pageshow and cancel timers on state changes. Grace resets update the display from the new deadline; unread, blocked and expired states remove it. Never let the display authorize access.
+- Test start/end, clock jumps, hidden-tab resume, shared deadline changes, expiry, responsive placement and accessibility. Verify full browsing expires across tabs and the grace indicator stays accurate after legitimate activity.
+
+### C — Typing challenge backdrop and stable warning space
+
+- Replace the visible opaque black rectangle behind the typing test in `content/challenge.js` with a full-width translucent band centered on the test. Use `backdrop-filter` blur and a dark tint with a vertical mask or layered gradients fading to transparent above and below. Keep text and controls on an unmasked foreground layer; avoid blurring the foreground or intercepting pointer input.
+- Size the band from the challenge region with responsive padding and soft fade extent. Use feature detection and a readable translucent gradient fallback when backdrop filtering is unavailable. Avoid animating blur or repainting the entire viewport on keystrokes.
+- Reserve stable space for Caps Lock and focus warnings even when neither is visible. Toggle visibility/opacity on persistent slots with appropriate accessibility semantics; preserve focus behavior and avoid layout shifts at all supported viewport sizes. Handle simultaneous warnings without overlap.
+- Test bounding boxes before/after warnings, focus and blur, 100-word prompts, keyboard correction and split panes. Capture synthetic Zen previews to verify the fade, text contrast and lack of a hard rectangular edge.
+
+### D — Restyle the pause page using the supplied references
+
+- Review [Zen Browser](https://zen-browser.app/) and [Dia Browser](https://www.diabrowser.com/) for typography, spacing, surfaces, borders, hierarchy and restrained interaction states. Record specific transferable observations and the chosen original styling in the roadmap; keep the existing general layout the user likes.
+- Apply a consistent visual system across the pause page and challenge, including headings, body, buttons, countdown and warnings. Reuse the locally bundled Montserrat font and license; verify actual font application in the shadow UI and fallback behavior. Do not load remote fonts or copy proprietary assets.
+- Refine surfaces, radii, control sizes, border contrast, hover/focus/disabled states and alignment in `content/gate.js` and `content/challenge.js`. Preserve the black/peach identity unless the reference review supports a documented refinement. Keep visible keyboard focus, readable contrast and reduced-motion handling for new transitions.
+- Review blocked and active challenge states at standard tall/wide splits and small panes. Compare screenshots for consistent typography, visual hierarchy and stable layout; retain existing gate and challenge behavior.
+
+### E — Make cursor motion inverse parallax
+
+- Inspect the existing 85 ms pointer-following transform in `content/glow.js`. Change the target to a bounded offset toward the cursor relative to viewport center, with reduced travel and a dead zone or easing near center. The globe should lean toward the pointer without tracking its exact position.
+- Keep a stable layout anchor, time-based smoothing, one pending animation frame and transform-only updates. Clamp on resize, handle visibility and reveal cleanup, and avoid continuous work once settled. Respect the explicit cursor-following behavior already requested while avoiding unrelated motion changes.
+- Test center/edges, rapid pointer bursts, resize, idle shutdown and frame-rate independence. Use trusted Zen pointer input to inspect the direction and amplitude in both split orientations.
+
+### F — Replace the visibly flat globe rotation
+
+- Evaluate the current two pre-rasterized rotating textures against the supplied Apple device-pairing reference and the user's report. Prototype a true projected 3D particle shell with depth, self-occlusion or depth-weighted opacity, uneven filaments and changing viewpoints. Favor a batched WebGL point renderer with local deterministic particle data if supported; compare against a precomputed projected-frame fallback for environments without WebGL.
+- Keep cursor translation independent of sphere rotation. Bound particle count and device-pixel ratio, avoid per-frame allocations and synchronous GPU readbacks, and pause rendering when covered UI is hidden. Handle context loss and restore or fall back gracefully. Preserve first-frame gate protection and avoid external assets or background processing.
+- Measure initialization, CPU frame work and frame pacing separately; do not claim display-level 1 ms rendering. Inspect multiple angles for flat-layer artifacts and compare visual quality against the reference before selecting the implementation. Add deterministic projection/lifecycle tests and isolated Zen visual checks.
+
+### G — Final verification and handoff
+
+- Run `node --test tests/*.test.mjs`, `node tests/zen-smoke.mjs` and `node scripts/package.mjs --check`. Extend smoke coverage for last-read grace, countdown synchronization, challenge warning stability, backdrop, cursor motion and globe lifecycle. Inspect screenshots at 600×720, 1200×360 and a small viewport.
+- Rebuild the beta archive after production changes and verify allowlisted entries against source. Record test counts, timing scope, visual decisions, remaining authenticated checks and exact next task. Keep existing privacy constraints and live-validation limitations visible.
+
+## Pending authenticated acceptance
+
+Resume the user-assisted authenticated acceptance controls with one active Instagram test tab and the alternate account. Load the relevant temporary observer through Zen's `about:debugging#/runtime/this-firefox`, reload Instagram after installing or reloading an observer, and open its toolbar action to read the anonymous events. Keep native DM content out of copied logs.
+
+1. Media native discovery: follow the Stage 1 follow-up in LIVE_TESTING.md using the updated `.live-media-diagnostic/manifest.json` alone. Reload a read thread with shared media, copy the separate operation summaries before opening it, then after opening, and repeat with a different thread and the inbox. Identify reproducible native thread-operation names before preparing a narrowly allowlisted response-shape diagnostic. The post/carousel/Reel and expanded marker controls already observed anchorless post dialogs without reliable pre-click exact identity; do not repeat them unless new evidence requires a control. Unrelated Reel scroll was unavailable in the tested layout. Allow anchorless or same-URL media only after repeatable pre-click exact identity, opened-item match and unrelated-item detection are verified.
+2. Production gate: remove the media observer and load production `manifest.json` alongside `.live-diagnostic/manifest.json`. Enable AntiScroll's local diagnostics for the decision measurement. Mark each control before acting: zero-unread cold home load, unread reload, positive badge arrival from an already gated inbox/thread, then read last unread. Compare native first frame, same-document signal-to-reveal and the production `AntiScroll unread` decision timing separately. After a grant expires with zero unread, mark and generate a non-DM notification (such as a like/follow from the alternate account) and verify title-only evidence cannot grant DM access. Export only the observer's anonymous JSON and the relevant sanitized decision log.
+3. Account continuity: use the Live Observer alone, clear its log, reload with account A to establish baseline and observe the companion query. Mark A-to-B, switch within the same regular cookie store, and wait for its query; mark B-to-A and repeat. Repeat a same-account reload as a negative control. Look for baseline/same/different/missing/stale categories and compare badge initialization. Account continuity is unverified until repeated actual switches demonstrate reliable, timely evidence.
+4. Message activity: use `.live-article-diagnostic/manifest.json` on a read conversation. Mark each control before performing a successful outgoing send, failed/cancelled send, typing-only and incoming-while-zero test. Compare with receipts/reactions, older history and route changes. Retain the badge-based transitions until an independent committed activity signal is verified.
+
+## Archive
+
+Completed checkpoints and prior design specifications follow for reference. Historical next steps and measurements describe their original session. Current priorities are above.
+
+### Historical implementation tracker
 
 Last updated: December 29, 2026.
 
@@ -238,74 +394,11 @@ Last updated: December 29, 2026.
 - Final verification passed 199/199 Node tests, modified JavaScript syntax, manifest/package allowlist and diff whitespace checks. The isolated Zen 1.28b smoke exited successfully, including all five split panes, the 100-word draft and focus/typing corrections, desktop 5 rem Montserrat and rounded centered underline, wait and explicit start after DM grace expiry, shared FULL and full expiry. Standard panes 600×720, 1,200×360 and 960×540 have matching dialog scroll/client dimensions. Verified particle callback CPU p95 0.100 ms/max 0.240 ms (94 samples), tape input handler p95 0.080 ms/max 0.120 ms (240 samples), initial host 51 ms, first native hidden frame 1,246 ms and integrated first frame 1,256 ms (1,200 ms fixture delay). Latest synthetic badge-to-reveal took 33.22 ms, above the 20 ms target; the previous two runs measured 2.60 and 2.78 ms. Record this variability for future detector acceptance. CPU callback measurements and simulated 1,000 Hz timestamp tests do not measure physical presentation at 1,000 Hz. Normal Zen profile was untouched during smoke testing. Desktop and representative pane screenshots captured under `tmp/`.
 - Rebuilt the unsigned local beta: 84,041 bytes, SHA-256 `d1537969ea415c654f9b587930e5dcb5a821945c31cd3c2de4a699e6bf00adad`. Independent verification confirmed all 23 allowlisted production entries, exact source bytes and CRCs, manifest version and bundled font/license. Generated package and fixture screenshots/profiles are excluded from Git by `.gitignore`. The requested working-tree cleanup uses explicit, component-specific local commits. The authored files pass whitespace checks; the verbatim upstream OFL license retains its original trailing space. The remaining user-assisted authenticated controls are still the next project milestone.
 
-**Next actionable tasks:** Resume the user-assisted authenticated acceptance controls with one active Instagram test tab and the alternate account. Load the relevant temporary observer through Zen's `about:debugging#/runtime/this-firefox`, reload Instagram after installing or reloading an observer, and open its toolbar action to read the anonymous events. Keep native DM content out of copied logs.
-
-1. Media native discovery: follow the Stage 1 follow-up in LIVE_TESTING.md using the updated `.live-media-diagnostic/manifest.json` alone. Reload a read thread with shared media, copy the separate operation summaries before opening it, then after opening, and repeat with a different thread and the inbox. Identify reproducible native thread-operation names before preparing a narrowly allowlisted response-shape diagnostic. The post/carousel/Reel and expanded marker controls already observed anchorless post dialogs without reliable pre-click exact identity; do not repeat them unless new evidence requires a control. Unrelated Reel scroll was unavailable in the tested layout. Allow anchorless or same-URL media only after repeatable pre-click exact identity, opened-item match and unrelated-item detection are verified.
-2. Production gate: remove the media observer and load production `manifest.json` alongside `.live-diagnostic/manifest.json`. Enable AntiScroll's local diagnostics for the decision measurement. Mark each control before acting: zero-unread cold home load, unread reload, positive badge arrival from an already gated inbox/thread, then read last unread. Compare native first frame, same-document signal-to-reveal and the production `AntiScroll unread` decision timing separately. After a grant expires with zero unread, mark and generate a non-DM notification (such as a like/follow from the alternate account) and verify title-only evidence cannot grant DM access. Export only the observer's anonymous JSON and the relevant sanitized decision log.
-3. Account continuity: use the Live Observer alone, clear its log, reload with account A to establish baseline and observe the companion query. Mark A-to-B, switch within the same regular cookie store, and wait for its query; mark B-to-A and repeat. Repeat a same-account reload as a negative control. Look for baseline/same/different/missing/stale categories and compare badge initialization. Account continuity is unverified until repeated actual switches demonstrate reliable, timely evidence.
-4. Message activity: use `.live-article-diagnostic/manifest.json` on a read conversation. Mark each control before performing a successful outgoing send, failed/cancelled send, typing-only and incoming-while-zero test. Compare with receipts/reactions, older history and route changes. Retain the badge-based transitions until an independent committed activity signal is verified.
-
 Initial global zero, badge-less activity, anchorless/same-URL media and same-store account switching remain limitations of the local beta. Run Node, isolated Zen and `node scripts/package.mjs` with archive entry verification after any production changes. Complete authenticated acceptance before calling the release stable.
 
-### December 30 requested changes — pending implementation
+### Original phased implementation specifications
 
-Source: `123026changes.txt` (tasks retained here before removing the input file). This session only records the work. All tasks below remain open. Preserve existing access rules, local-only processing, first-frame protection and responsive layouts. The latest user request limits this session to roadmap edits.
-
-#### Priority and critical path
-
-1. **P0 — Repair last-unread to grace transition (A).** Reproduce and fix authorization/detection first. This determines the deadline that the new countdown must display.
-2. **P1 — Shared countdown and progress display (B).** Build on verified deadline semantics from A; use the same component for DM grace and forced full browsing.
-3. **P1 — Stabilize challenge layout and backdrop (C).** Can run alongside A/B after checking the existing challenge DOM. Establish stable geometry before restyling controls.
-4. **P1 — Reference review and pause-page styling (D).** Review the two supplied sites first; apply the visual system to the stabilized challenge and pause layout. Font consistency can proceed independently.
-5. **P2 — Refine cursor parallax and globe rendering (E/F).** Measure the existing effect and prototype the sphere independently of authorization. Integrate after styling establishes the globe's placement. E and F share rendering code, so coordinate ownership of `content/glow.js`.
-6. **P0 release gate — Integrated verification (G).** Run focused tests during each task, then full Node and isolated Zen checks, visual inspection and package verification. Record remaining authenticated controls before declaring completion.
-
-#### A — Grace period closes when the last unread DM is opened
-
-- Reproduce positive badge → open/read last conversation → empty badge with the same document, with inbox/thread navigation and in multiple tabs. Inspect `content/detection.js`, `content/observation-session.js`, `content/controller.js`, `authorization.js` and `shared/state.js` for the ordering of badge removal, unknown evidence, document/session replacement, route checks and shared snapshot delivery. The report is a symptom; the root cause is unverified.
-- Trace only anonymous state transitions, route categories and relative timing. Check whether an initialized positive is discarded as unknown before the zero event, whether replacing the anchor loses valid evidence, and whether route gating or stale cross-tab messages cover an otherwise valid grace grant. Do not infer initial zero from an empty placeholder or retain message/account identifiers.
-- Fix the narrowest proven cause. A verified last-positive-to-zero transition must atomically set `DM_GRACE` with `now + graceSeconds * 1000` in shared authorization. Prevent duplicate zero observations, reloads and tab switches from restarting the deadline. Preserve conservative unknown fallback, expiry and independent cookie-store isolation. Keep the current conversation and draft intact.
-- Add regression tests for event order permutations, anchor replacement, route transition, late unknown/positive messages, duplicate observations, expiry and two tabs. Extend isolated Zen fixtures for the actual click/read sequence. Live authenticated confirmation remains pending until tested with the alternate account; verify last-read grace, sending/receiving activity and no home-feed access.
-
-#### B — Osu-style pie and digital countdown
-
-- Show remaining time during DM grace and forced full browsing, using the authoritative shared absolute deadline and the duration at grant creation. Determine how to present the indicator without obscuring native DMs or disrupting the current document. Keep temporary DM access clearly distinguished if it shares the timed presentation.
-- Implement a reusable local indicator with an SVG circle or CSS conic gradient filled as remaining time / total duration, clamped to 0–1. Match the existing palette and Montserrat; use tabular numerals in `mm:ss` (or hours when needed), round remaining seconds up, and expose an accessible text label without announcing every tick.
-- Derive display from `Date.now()` and the deadline, never decrement a counter. Update only while visible and timed, schedule at the required visual cadence, reconcile on visibility/pageshow and cancel timers on state changes. Grace resets update the display from the new deadline; unread, blocked and expired states remove it. Never let the display authorize access.
-- Test start/end, clock jumps, hidden-tab resume, shared deadline changes, expiry, responsive placement and accessibility. Verify full browsing expires across tabs and the grace indicator stays accurate after legitimate activity.
-
-#### C — Typing challenge backdrop and stable warning space
-
-- Replace the visible opaque black rectangle behind the typing test in `content/challenge.js` with a full-width translucent band centered on the test. Use `backdrop-filter` blur and a dark tint with a vertical mask or layered gradients fading to transparent above and below. Keep text and controls on an unmasked foreground layer; avoid blurring the foreground or intercepting pointer input.
-- Size the band from the challenge region with responsive padding and soft fade extent. Use feature detection and a readable translucent gradient fallback when backdrop filtering is unavailable. Avoid animating blur or repainting the entire viewport on keystrokes.
-- Reserve stable space for Caps Lock and focus warnings even when neither is visible. Toggle visibility/opacity on persistent slots with appropriate accessibility semantics; preserve focus behavior and avoid layout shifts at all supported viewport sizes. Handle simultaneous warnings without overlap.
-- Test bounding boxes before/after warnings, focus and blur, 100-word prompts, keyboard correction and split panes. Capture synthetic Zen previews to verify the fade, text contrast and lack of a hard rectangular edge.
-
-#### D — Restyle the pause page using the supplied references
-
-- Review [Zen Browser](https://zen-browser.app/) and [Dia Browser](https://www.diabrowser.com/) for typography, spacing, surfaces, borders, hierarchy and restrained interaction states. Record specific transferable observations and the chosen original styling in the roadmap; keep the existing general layout the user likes.
-- Apply a consistent visual system across the pause page and challenge, including headings, body, buttons, countdown and warnings. Reuse the locally bundled Montserrat font and license; verify actual font application in the shadow UI and fallback behavior. Do not load remote fonts or copy proprietary assets.
-- Refine surfaces, radii, control sizes, border contrast, hover/focus/disabled states and alignment in `content/gate.js` and `content/challenge.js`. Preserve the black/peach identity unless the reference review supports a documented refinement. Keep visible keyboard focus, readable contrast and reduced-motion handling for new transitions.
-- Review blocked and active challenge states at standard tall/wide splits and small panes. Compare screenshots for consistent typography, visual hierarchy and stable layout; retain existing gate and challenge behavior.
-
-#### E — Make cursor motion inverse parallax
-
-- Inspect the existing 85 ms pointer-following transform in `content/glow.js`. Change the target to a bounded offset toward the cursor relative to viewport center, with reduced travel and a dead zone or easing near center. The globe should lean toward the pointer without tracking its exact position.
-- Keep a stable layout anchor, time-based smoothing, one pending animation frame and transform-only updates. Clamp on resize, handle visibility and reveal cleanup, and avoid continuous work once settled. Respect the explicit cursor-following behavior already requested while avoiding unrelated motion changes.
-- Test center/edges, rapid pointer bursts, resize, idle shutdown and frame-rate independence. Use trusted Zen pointer input to inspect the direction and amplitude in both split orientations.
-
-#### F — Replace the visibly flat globe rotation
-
-- Evaluate the current two pre-rasterized rotating textures against the supplied Apple device-pairing reference and the user's report. Prototype a true projected 3D particle shell with depth, self-occlusion or depth-weighted opacity, uneven filaments and changing viewpoints. Favor a batched WebGL point renderer with local deterministic particle data if supported; compare against a precomputed projected-frame fallback for environments without WebGL.
-- Keep cursor translation independent of sphere rotation. Bound particle count and device-pixel ratio, avoid per-frame allocations and synchronous GPU readbacks, and pause rendering when covered UI is hidden. Handle context loss and restore or fall back gracefully. Preserve first-frame gate protection and avoid external assets or background processing.
-- Measure initialization, CPU frame work and frame pacing separately; do not claim display-level 1 ms rendering. Inspect multiple angles for flat-layer artifacts and compare visual quality against the reference before selecting the implementation. Add deterministic projection/lifecycle tests and isolated Zen visual checks.
-
-#### G — Final verification and handoff
-
-- Run `node --test tests/*.test.mjs`, `node tests/zen-smoke.mjs` and `node scripts/package.mjs --check`. Extend smoke coverage for last-read grace, countdown synchronization, challenge warning stability, backdrop, cursor motion and globe lifecycle. Inspect screenshots at 600×720, 1200×360 and a small viewport.
-- Rebuild the beta archive after production changes and verify allowlisted entries against source. Record test counts, timing scope, visual decisions, remaining authenticated checks and exact next task. Keep existing privacy constraints and live-validation limitations visible.
-
-## 0. Establish the baseline
+### 0. Establish the baseline
 
 - Record the tested Firefox/Zen version, Instagram locale, and active layout. Use two accounts for reproducible unread transitions.
 - Choose a minimal extension source layout, such as `manifest.json`, `background.js`, `content/gate.js`, `content/detection.js`, `content/navigation.js`, `content/challenge.js`, `content/styles.css`, `options/*`, `shared/state.js`, `shared/settings.js`, and `tests/*`.
@@ -316,7 +409,7 @@ Source: `123026changes.txt` (tasks retained here before removing the input file)
 
 Acceptance: a temporary extension loads in Zen, with diagnostic output limited to anonymous state transitions and timings.
 
-## 1. Implement a paint-safe gate
+### 1. Implement a paint-safe gate
 
 The highest-priority UI invariant is that the user never views an unapproved feed.
 
@@ -329,9 +422,9 @@ The highest-priority UI invariant is that the user never views an unapproved fee
 
 Acceptance: cold load, warm reload, direct home URL, back/forward and slow-connection tests show no feed frame before authorization; Instagram still initializes its normal requests.
 
-## 2. Build the unread detector
+### 2. Build the unread detector
 
-### 2.1 Data model
+#### 2.1 Data model
 
 Return an explicit result such as `{ kind: "positive" | "zero" | "unknown", count, source, observedAt, documentId }`. Counts may be nullable when only a positive observation is established. Maintain in-memory per-document readiness separately from current count. Use a fresh document identity on each load; reset on logout or account changes. Include monotonic observation sequencing to stop late messages from overriding newer evidence.
 
@@ -341,7 +434,7 @@ Return an explicit result such as `{ kind: "positive" | "zero" | "unknown", coun
 - Never use a fixed delay to conclude zero. A bounded timeout can transition checking to temporary DM access if the native signal never arrives.
 - Use title only as supporting evidence. Parenthesized titles can reflect notifications other than DMs, so do not grant DM access solely on that basis.
 
-### 2.2 Native GraphQL observation (startup)
+#### 2.2 Native GraphQL observation (startup)
 
 Passively inspect responses Instagram already makes. Avoid adding unsolicited network requests, private API calls or extra inbox fetches as the initial strategy.
 
@@ -355,7 +448,7 @@ Passively inspect responses Instagram already makes. Avoid adding unsolicited ne
 8. Investigate the native app's inbox-only `useIGDSystemFolderUnreadThreadCountQuery` as a possible aggregate or readiness signal. Its existence was observed, but its response schema and reliability were not validated. Also investigate a native committed DM badge state with a stable observable interface. Avoid depending on generated React internals unless there is no maintainable alternative, and never claim readiness without testing zero and positive controls. There is no verified global initial-zero marker yet.
 9. Publish sanitized detector results via extension messaging. Do not transmit entire threads or receipt values across extension contexts. Dispose of request buffers immediately after summarization. Ignore results for expired navigation epochs or different accounts. Test response ordering when badge and companion query arrive in either sequence.
 
-### 2.3 Targeted DOM observation (live)
+#### 2.3 Targeted DOM observation (live)
 
 - Locate `a[href="/direct/inbox/"]`; in the tested layout the text was MessagesMessages or Messages1Messages, and a descendant span held the number. Prefer numeric-only badge text within this navigation link and support values such as 9+. Avoid relying on localized labels or concatenated text matching.
 - Observe the badge subtree using MutationObserver for childList and characterData. Watch the title as corroboration. Use a narrowly scoped structural observer or reconciliation on route changes to reacquire a replaced anchor.
@@ -365,7 +458,7 @@ Passively inspect responses Instagram already makes. Avoid adding unsolicited ne
 
 Acceptance: fixtures and live runs demonstrate one unread positive, zero in a complete or verified initialized scope, false initial zero, partial zero, missing receipt, response ordering and unsupported layouts. If no reliable global initial-zero marker emerges, ship the explicit unknown fallback and document that limitation.
 
-## 3. Implement shared authorization and clocks
+### 3. Implement shared authorization and clocks
 
 Make the background the authority for granted access and challenge completion coordination. Keep per-tab route and document detection in content scripts. Implement pure state transitions first and verify them with synthetic clock inputs.
 
@@ -388,7 +481,7 @@ Make the background the authority for granted access and challenge completion co
 
 Acceptance: unread-to-grace, zero-activity resets, new unread, grace expiry, fallback expiry, refresh, multiple tabs, background restart, sleep and simultaneous events work without renewing deadlines accidentally.
 
-## 4. Restrict navigation and shared media
+### 4. Restrict navigation and shared media
 
 - Parse URLs using URL. Explicitly classify Instagram main feed, Explore, Reels, inbox, threads, and individual media URLs. Treat unrecognized routes conservatively during DM-only access. Do not assume every page under /direct/ is safe without verifying.
 - Detect SPA URL changes with supported navigation signals such as Firefox webNavigation.onHistoryStateUpdated if needed, plus popstate and DOM reconciliation; avoid intrusive page code unless necessary. Cover forbidden navigation before revealing content.
@@ -400,7 +493,7 @@ Acceptance: unread-to-grace, zero-activity resets, new unread, grace expiry, fal
 
 Acceptance: origin shared media works, same item carousel works, unrelated infinite reel scrolling fails, and every alternate entry path obeys current authorization.
 
-## 5. Detect meaningful message activity
+### 5. Detect meaningful message activity
 
 - Inspect actual sent and received message UI transitions in the active conversation. Identify stable message IDs or verified semantic markers where available. Observe the narrow conversation container and baseline existing rows on mount, so hydration or scrolling older messages cannot imitate a new message.
 - Sending should reset zero-unread grace only on successfully sent message evidence, not every keypress or click on Send. Incoming messages in a currently open conversation may never increase the badge; detect genuinely new incoming activity separately.
@@ -410,7 +503,7 @@ Acceptance: origin shared media works, same item carousel works, unrelated infin
 
 Acceptance: successful send and incoming message reset grace; deleted/failed sends, typing, repaint, older history, and unrelated notifications do not.
 
-## 6. Design and implement the gate and deliberate override
+### 6. Design and implement the gate and deliberate override
 
 - Gate offers Leave and Continue anyway with concise explanatory text and keyboard-accessible controls. Leave uses a safe, predictable action such as navigating back when possible or closing the current tab through the background (verify behavior for pinned/last tabs).
 - Clicking Continue anyway creates a challenge and records a fixed wait deadline using the configured duration. Use a locally bundled common-word list; sample 10, 15, 25, 50 or 100 words (default 15) using local randomness. Avoid network and AI dependencies.
@@ -422,7 +515,7 @@ Acceptance: successful send and incoming message reset grace; deleted/failed sen
 
 Acceptance: all five word counts, incorrect input, correction, paste/drop, cancellation, independent timer and typing completion, exact start, multiple tabs and expiry work with keyboard interaction.
 
-## 7. Settings, privacy and diagnostics
+### 7. Settings, privacy and diagnostics
 
 - Implement an options page with DM grace default 180 seconds, override wait default 30 seconds, typing count default 15 and FULL duration default 300 seconds. Validate finite positive duration values, choose sensible documented limits, and enumerate only supported word counts.
 - Centralize defaults and settings validation. Handle missing, invalid and migrated settings from local storage; avoid unbounded values or accidental unit conversion.
@@ -433,7 +526,7 @@ Acceptance: all five word counts, incorrect input, correction, paste/drop, cance
 
 Acceptance: settings survive restart, invalid input is handled, diagnostics are off by default and no sensitive data is retained.
 
-## 8. Test matrix and release checkpoints
+### 8. Test matrix and release checkpoints
 
 Run pure unit tests for parser edge cases, access transition and deadline logic, challenge validation and route classification. Use synthetic GraphQL fixtures for positive, zero, partial pages, missing identity, missing receipt, muted thread, wrong ID, malformed and out-of-order responses.
 
@@ -459,7 +552,7 @@ Use Zen and the alternate account for live acceptance. Record enough anonymous t
 | Full access expires | Gate in current tab |
 | Detector latency | <=20 ms from reliable observation to decision under normal load; report measured misses |
 
-### Delivery order
+#### Delivery order
 
 1. Installable skeleton and paint-safe gate.
 2. Startup detector and live positive/zero/unknown handling with recorded evidence.
@@ -471,7 +564,7 @@ Use Zen and the alternate account for live acceptance. Record enough anonymous t
 
 Each checkpoint should leave a runnable extension, report tests and unresolved Instagram-specific assumptions, and update the roadmap if new measurements change the recommendation. The initial-global-zero uncertainty must remain visible until independently verified.
 
-## References
+### References
 
 - https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/filterResponseData
 - https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts

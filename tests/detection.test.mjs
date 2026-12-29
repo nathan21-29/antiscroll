@@ -268,7 +268,7 @@ test('unsupported text on the known numeric badge is unknown until a positive is
   }
 });
 
-test('pathname changes invalidate prior badge readiness before another empty observation', () => {
+test('a continuous anchor retains positive readiness across inbox navigation', () => {
   const env = makeEnvironment();
   env.document.location = { pathname: '/' };
   const oldDocument = globalThis.document;
@@ -285,8 +285,8 @@ test('pathname changes invalidate prior badge readiness before another empty obs
     env.document.location.pathname = '/direct/inbox/';
     env.anchor.setBadge(null);
     notify(env.anchor);
-    assert.equal(results.at(-1).kind, 'unknown');
-    assert.equal(results.at(-1).count, null);
+    assert.equal(results.at(-1).kind, 'zero');
+    assert.equal(results.at(-1).count, 0);
     stop();
   } finally {
     globalThis.document = oldDocument;

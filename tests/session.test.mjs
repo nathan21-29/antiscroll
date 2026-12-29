@@ -185,14 +185,14 @@ test('route and root changes start a new evidence episode and reject stale nativ
   assert.equal(h.api.getCurrent().kind, 'positive');
 });
 
-test('history-only route change synchronously resets the episode and reacquires the badge', () => {
+test('history-only route change rejects old native evidence while retaining the observer', () => {
   const h = createSessionHarness();
   h.send(graphMessage({}));
   h.setPath('/direct/inbox/');
   h.setDateNow(1_000_100);
   h.setNow(100);
   assert.equal(h.api.reconcile(), true);
-  assert.equal(h.stopped, 1);
+  assert.equal(h.stopped, 0);
   assert.equal(h.api.getCurrent().kind, 'unknown');
   const count = h.messages.length;
   h.send(graphMessage({}));

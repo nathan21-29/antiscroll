@@ -1,185 +1,469 @@
 (() => {
   "use strict";
 
-  // Time constant in milliseconds. The same response curve applies regardless
-  // of how often the browser delivers animation frames.
   const smoothingMs = 85;
   const settlePixels = 0.25;
-  const textureSize = 640;
-  const particleLayers = 2;
+  const maxTravel = 36;
+  const deadZone = 12;
+  const particleCount = 12000;
+  const maxPixelRatio = 1.5;
+  const maxCanvasSize = 1024;
+  const maxDrawRate = 90;
+  const fallbackDrawRate = 30;
+  const pressureDrawRate = 60;
+  const stride = 5;
 
-  // Rasterize a projected, depth-shaded particle shell once. Neighboring
-  // filaments have different densities, so independently rotating the two
-  // textures produces a changing, softly scattered globe.
-  function paintParticles(canvas, layer) {
-    canvas.width = canvas.height = textureSize;
-    const context = canvas.getContext("2d");
-    if (!context) return false;
-    const image = context.createImageData(textureSize, textureSize);
-    const pixels = image.data;
-    const center = textureSize / 2;
-    const radius = center * 0.87;
-    const phase = layer * 2.3;
-    const tilt = 0.35 + layer * 0.48;
-    const cosTilt = Math.cos(tilt);
-    const sinTilt = Math.sin(tilt);
-    let seed = 0x68bc21eb + layer * 0x193a53;
+  // Use whole display callbacks for even spacing. Measure the delivered
+  // cadence periodically, and only reduce quality after sustained misses.
+  function createDrawBudget(fallback) {
+    const intervals = new Float64Array(256);
+    let count = 0, sampleTime = 0, pressureWindows = 0;
+    let period = 0, drawEvery = 0, ticks = 0, lastDraw = null;
+    let candidatePeriod = 0, unstableWindows = 0, stableWindows = 0;
+    let unstableCadence = false, pressureLimited = false;
+    let rate = fallback ? fallbackDrawRate : maxDrawRate;
+    let minimumGap = 1000 / rate - 1;
+    let scale = 1;
 
+    function measurePeriod(samples) {
+      const normalLimit = samples[Math.floor(samples.length / 4)] * 1.35;
+      let sum = 0, normalCount = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const interval = samples[i];
+        if (interval > normalLimit) break;
+        sum += interval;
+        normalCount++;
+      }
+      return sum / normalCount;
+    }
+
+    function similarPeriod(a, b) {
+      return Math.abs(a - b) <= Math.max(0.7, b * 0.08);
+    }
+
+    function updateCadence(samples, measured) {
+      let irregular = 0, late = 0;
+      const irregularTolerance = Math.max(1, measured * 0.12);
+      const lateThreshold = measured * 1.5;
+      for (let i = 0; i < samples.length; i++) {
+        const interval = samples[i];
+        const slots = Math.max(1, Math.round(interval / measured));
+        if (Math.abs(interval - slots * measured) > irregularTolerance) irregular++;
+        if (interval > lateThreshold) late++;
+      }
+      const varied = irregular / samples.length >= 0.15;
+      const lateFraction = late / samples.length;
+      const unstable = varied || lateFraction >= 0.35;
+
+      // A new steady cadence must persist for two windows. A return to the
+      // old cadence after an unconfirmed change is itself an instability.
+      let changed = false;
+      if (!period || similarPeriod(measured, period)) {
+        changed = candidatePeriod !== 0;
+        candidatePeriod = 0;
+        if (!varied) period = measured;
+      } else if (!varied && candidatePeriod && similarPeriod(measured, candidatePeriod)) {
+        period = measured;
+        candidatePeriod = 0;
+      } else {
+        changed = true;
+        candidatePeriod = measured;
+      }
+
+      if (!fallback && samples.length >= 12) {
+        const badWindow = unstable || changed;
+        unstableWindows = badWindow ? unstableWindows + 1 : 0;
+        stableWindows = badWindow ? 0 : stableWindows + 1;
+        if (unstableWindows >= 2) unstableCadence = true;
+        if (stableWindows >= 3) unstableCadence = false;
+      }
+      // Irregular refresh intervals alone do not establish render pressure.
+      pressureWindows = samples.length >= 12 && !varied && lateFraction >= 0.10
+        ? pressureWindows + 1 : 0;
+    }
+
+    return {
+      get scale() { return scale; },
+      observe(delta) {
+        if (delta <= 0) return false;
+        // Count missed refresh opportunities, without trying to render them.
+        ticks += period && delta >= period * 1.5 ? Math.round(delta / period) : 1;
+        intervals[count++] = delta;
+        sampleTime += Math.min(delta, 100);
+        if (!period && count === 8) {
+          period = measurePeriod(intervals.subarray(0, count).sort());
+          drawEvery = Math.max(1, Math.ceil((1000 / rate - 0.35) / period));
+        }
+        if (sampleTime < 1000 && count < intervals.length) return false;
+
+        const samples = intervals.subarray(0, count).sort();
+        // Average the normal cluster, excluding missed callbacks. This
+        // avoids changing divisors due to minor refresh timestamp jitter.
+        updateCadence(samples, measurePeriod(samples));
+        count = sampleTime = 0;
+
+        let resized = false;
+        if (!fallback && pressureWindows >= 2) {
+          if (scale > 0.65) {
+            scale = scale === 1 ? 0.8 : 0.65;
+            resized = true;
+          } else {
+            pressureLimited = true;
+          }
+          // Hold a lower tier for the visible episode to avoid oscillation.
+          pressureWindows = 0;
+        }
+        rate = fallback ? fallbackDrawRate : unstableCadence || pressureLimited ? pressureDrawRate : maxDrawRate;
+        minimumGap = 1000 / rate - (unstableCadence ? 0.35 : 1);
+        // A fixed refresh divisor is unreliable with a changing cadence.
+        // Use a minimum real-time gap until refresh timing settles again.
+        drawEvery = unstableCadence ? 0 : Math.max(1, Math.ceil((1000 / rate - 0.35) / period));
+        return resized;
+      },
+      ready(timestamp) {
+        if (lastDraw === null) return true;
+        // Allow minor timestamp jitter at an exact refresh-rate boundary.
+        // No accumulated draw debt: a missed frame never triggers a burst.
+        return ticks >= drawEvery && timestamp - lastDraw >= minimumGap;
+      },
+      didDraw(timestamp) {
+        lastDraw = timestamp;
+        ticks = 0;
+      },
+    };
+  }
+
+  // A deterministic shell with uneven, winding filaments. The final two
+  // components control point brightness and size. No account data is involved.
+  function makeParticles() {
+    const points = new Float32Array(particleCount * stride);
+    let seed = 0x68bc21eb;
     function random() {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return seed / 4294967296;
     }
-
-    function lightPixel(index, amount) {
-      pixels[index] = 240;
-      pixels[index + 1] = 211;
-      pixels[index + 2] = 201;
-      pixels[index + 3] += (255 - pixels[index + 3]) * Math.min(1, amount);
-    }
-
-    for (let i = 0; i < 14500; i++) {
+    for (let i = 0; i < particleCount; i++) {
       const latitude = random() * 2 - 1;
       const angle = random() * Math.PI * 2;
-      const ring = Math.sqrt(1 - latitude * latitude);
-      const x = ring * Math.cos(angle);
-      const z = ring * Math.sin(angle);
-      const wave = 0.5 + 0.5 * Math.sin(angle * 2.0 + latitude * 9.5 + 1.8 * Math.sin(latitude * 5.2 + phase) + phase);
-      const fineWave = 0.5 + 0.5 * Math.sin(angle * 5.0 - latitude * 12.0 + phase);
-      const filament = Math.pow(wave, 6) * 0.8 + Math.pow(fineWave, 9) * 0.2;
-      if (random() > 0.36 + filament * 0.64) continue;
-
-      // The denser strands hug the shell while faint specks diffuse inward
-      // and outward. Project a tilted sphere for front/back depth shading.
-      const spread = 0.92 + (random() - 0.5) * (0.08 + 0.38 * (1 - filament));
-      const y = latitude * cosTilt - z * sinTilt;
-      const depth = latitude * sinTilt + z * cosTilt;
-      const projection = spread / (1 - depth * 0.11);
-      const px = center + x * radius * projection;
-      const py = center + y * radius * projection;
-      const energy = (0.12 + filament * 2.40) * (0.58 + 0.42 * (depth + 1) / 2) * (0.65 + random() * 0.35);
-      const ix = Math.floor(px);
-      const iy = Math.floor(py);
-      if (ix < 0 || ix >= textureSize - 1 || iy < 0 || iy >= textureSize - 1) continue;
-      const fx = px - ix;
-      const fy = py - iy;
-      const index = (iy * textureSize + ix) * 4;
-      // Bilinear splatting creates fine, smooth particles at subpixel positions.
-      lightPixel(index, energy * (1 - fx) * (1 - fy));
-      lightPixel(index + 4, energy * fx * (1 - fy));
-      lightPixel(index + textureSize * 4, energy * (1 - fx) * fy);
-      lightPixel(index + (textureSize + 1) * 4, energy * fx * fy);
+      const wave = 0.5 + 0.5 * Math.sin(angle * 2 + latitude * 9.5 + 1.8 * Math.sin(latitude * 5.2));
+      const fine = 0.5 + 0.5 * Math.sin(angle * 5 - latitude * 12 + 2.3);
+      const filament = Math.pow(wave, 6) * 0.8 + Math.pow(fine, 9) * 0.2;
+      const radius = 0.88 + (random() - 0.5) * (0.08 + 0.40 * (1 - filament));
+      const ring = Math.sqrt(1 - latitude * latitude) * radius;
+      const offset = i * stride;
+      points[offset] = ring * Math.cos(angle);
+      points[offset + 1] = latitude * radius;
+      points[offset + 2] = ring * Math.sin(angle);
+      points[offset + 3] = (0.12 + filament * 0.88) * (0.65 + random() * 0.35);
+      points[offset + 4] = 0.65 + random() * 0.7;
     }
+    return points;
+  }
 
-    context.putImageData(image, 0, 0);
-    return true;
+  // A bounded displacement relative to the stable viewport center. The
+  // softened radial response has a small dead zone and approaches maxTravel.
+  function pointerScale(dx, dy) {
+    const distance = Math.hypot(dx, dy);
+    if (distance <= deadZone) return 0;
+    return maxTravel * (1 - Math.exp(-(distance - deadZone) / 180)) / distance;
+  }
+
+  const vertexSource = `
+    attribute vec3 position;
+    attribute vec2 appearance;
+    uniform vec4 rotation;
+    uniform float pixelRatio;
+    varying float opacity;
+    void main() {
+      float cy = rotation.x, sy = rotation.y;
+      float cx = rotation.z, sx = rotation.w;
+      vec3 p = vec3(position.x * cy + position.z * sy, position.y,
+                    -position.x * sy + position.z * cy);
+      p = vec3(p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx);
+      // The rasterizer performs the perspective divide using clip-space w.
+      gl_Position = vec4(p.xy * 0.80, 0.0, 1.0 - p.z * 0.12);
+      gl_PointSize = max(1.0, pixelRatio * appearance.y * (1.0 + (p.z + 1.0) * 0.28));
+      opacity = appearance.x * (0.14 + 0.86 * smoothstep(-0.85, 0.8, p.z));
+    }`;
+  const fragmentSource = `
+    precision mediump float;
+    varying float opacity;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+      float alpha = (1.0 - smoothstep(0.30, 1.0, d)) * opacity;
+      gl_FragColor = vec4(0.941, 0.827, 0.788, alpha);
+    }`;
+
+  function createWebGL(canvas, points) {
+    let gl;
+    try {
+      gl = canvas.getContext("webgl", { alpha: true, antialias: false, depth: false, premultipliedAlpha: true });
+      if (!gl) return null;
+      function compile(type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        return shader;
+      }
+      const vertex = compile(gl.VERTEX_SHADER, vertexSource);
+      const fragment = compile(gl.FRAGMENT_SHADER, fragmentSource);
+      const program = gl.createProgram();
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      // Submit both shaders and the link before querying any status, so the
+      // graphics driver can overlap compilation work during initialization.
+      const ready = gl.getProgramParameter(program, gl.LINK_STATUS) &&
+        gl.getShaderParameter(vertex, gl.COMPILE_STATUS) &&
+        gl.getShaderParameter(fragment, gl.COMPILE_STATUS);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
+      if (!ready) {
+        gl.deleteProgram(program);
+        return null;
+      }
+      gl.useProgram(program);
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, points, gl.STATIC_DRAW);
+      const position = gl.getAttribLocation(program, "position");
+      const appearance = gl.getAttribLocation(program, "appearance");
+      gl.enableVertexAttribArray(position);
+      gl.enableVertexAttribArray(appearance);
+      gl.vertexAttribPointer(position, 3, gl.FLOAT, false, stride * 4, 0);
+      gl.vertexAttribPointer(appearance, 2, gl.FLOAT, false, stride * 4, 12);
+      const rotation = gl.getUniformLocation(program, "rotation");
+      const ratio = gl.getUniformLocation(program, "pixelRatio");
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.clearColor(0, 0, 0, 0);
+      return {
+        resize(size, pixelRatio) {
+          canvas.width = canvas.height = size;
+          gl.viewport(0, 0, size, size);
+          gl.uniform1f(ratio, pixelRatio);
+        },
+        draw(yaw, pitch) {
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          // Calculate the shared rotation once instead of per vertex.
+          gl.uniform4f(rotation, Math.cos(yaw), Math.sin(yaw), Math.cos(pitch), Math.sin(pitch));
+          gl.drawArrays(gl.POINTS, 0, particleCount);
+        },
+        dispose() {
+          gl.deleteBuffer(buffer);
+          gl.deleteProgram(program);
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Project the same shell on the CPU when WebGL is unavailable or lost.
+  // Batch points by depth to keep canvas state changes bounded.
+  function createCanvas2D(canvas, points) {
+    const context = canvas.getContext("2d");
+    if (!context) return null;
+    const projected = new Float32Array(particleCount * 2);
+    const bins = 8;
+    const heads = new Int32Array(bins);
+    const next = new Int32Array(particleCount);
+    const colors = Array.from({ length: bins }, (_, bin) =>
+      `rgba(240,211,201,${0.04 + bin * 0.105})`);
+    let size = 0;
+    let ratio = 1;
+    return {
+      resize(nextSize, nextRatio) {
+        size = canvas.width = canvas.height = nextSize;
+        ratio = nextRatio;
+      },
+      draw(yaw, pitch) {
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const cx = Math.cos(pitch), sx = Math.sin(pitch);
+        const half = size / 2;
+        context.clearRect(0, 0, size, size);
+        heads.fill(-1);
+        // Prepend in reverse order so each depth bin retains particle order.
+        for (let p = particleCount - 1; p >= 0; p--) {
+          const i = p * stride, j = p * 2;
+          const x = points[i] * cy + points[i + 2] * sy;
+          const z = -points[i] * sy + points[i + 2] * cy;
+          const y = points[i + 1] * cx - z * sx;
+          const depth = points[i + 1] * sx + z * cx;
+          const perspective = 0.80 / (1 - depth * 0.12);
+          projected[j] = half + x * half * perspective;
+          projected[j + 1] = half - y * half * perspective;
+          const level = (depth + 0.85) / 1.65;
+          const clampedLevel = level < 0 ? 0 : level > 1 ? 1 : level;
+          const brightness = points[i + 3] * (0.14 + 0.86 * clampedLevel);
+          // Shell brightness is nonnegative, so only the upper bin needs clamping.
+          const bin = Math.min(bins - 1, Math.floor(brightness * bins));
+          next[p] = heads[bin];
+          heads[bin] = p;
+        }
+        for (let bin = 0; bin < bins; bin++) {
+          context.fillStyle = colors[bin];
+          context.beginPath();
+          for (let p = heads[bin]; p !== -1; p = next[p]) {
+            const i = p * stride, j = p * 2;
+            const dot = ratio * points[i + 4] * (0.65 + points[i + 3] * 0.8);
+            context.rect(projected[j], projected[j + 1], dot, dot);
+          }
+          context.fill();
+        }
+      },
+      dispose() {},
+      fallback: true,
+    };
   }
 
   function mount(modal, glow) {
-    let x = null;
-    let y = null;
-    let targetX;
-    let targetY;
-    let previousTime;
-    let frame = null;
-    let builtLayers = 0;
-    let idle = null;
+    const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reducedMotion = motionPreference.matches;
+    const glowStyle = glow.style;
+    let x = 0, y = 0, targetX = 0, targetY = 0;
+    let frame = null, idle = null, previousTime = null, budget = null;
+    let elapsedRotation = 0, renderer = null, canvas = null, points = null;
+    let canvasSize = 0, canvasRatio = 0;
+    let active = false, positioned = false, needsDraw = true;
 
-    function resetPosition() {
-      if (frame !== null) cancelAnimationFrame(frame);
-      frame = null;
-      if (x !== null) glow.style.transform = "";
-      x = y = null;
+    function visible() {
+      return active && modal.open && !document.hidden;
     }
 
     function writePosition() {
-      glow.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+      glowStyle.transform = `translate3d(${x}px, ${y}px, 0)`;
+      positioned = true;
     }
 
-    function resizePosition() {
-      if (x === null) return;
-      // Pointer coordinates and the fixed glow viewport both use CSS pixels.
-      // Keep the last position inside a shrinking split pane without resetting
-      // the globe to its center or interrupting its CSS rotation.
-      const width = Math.max(0, window.innerWidth);
-      const height = Math.max(0, window.innerHeight);
-      x = Math.min(width, Math.max(0, x));
-      y = Math.min(height, Math.max(0, y));
-      targetX = Math.min(width, Math.max(0, targetX));
-      targetY = Math.min(height, Math.max(0, targetY));
-      writePosition();
+    function resizeCanvas() {
+      if (!canvas || !renderer) return;
+      const width = glow.getBoundingClientRect().width;
+      const ratio = Math.min(maxPixelRatio, window.devicePixelRatio || 1) * budget.scale;
+      const size = Math.max(1, Math.min(maxCanvasSize, Math.round(width * ratio)));
+      if (size !== canvasSize || ratio !== canvasRatio) {
+        renderer.resize(size, ratio);
+        canvasSize = size;
+        canvasRatio = ratio;
+      }
+      needsDraw = true;
     }
 
-    function scheduleLayer() {
-      if (builtLayers >= particleLayers || idle !== null) return;
-      idle = requestIdleCallback(() => {
-        idle = null;
-        if (!modal.open || document.hidden) return;
-        const canvas = document.createElement("canvas");
-        canvas.className = "particle-globe-layer";
-        if (!paintParticles(canvas, builtLayers)) {
-          builtLayers = particleLayers;
-          return;
-        }
-        glow.append(canvas);
-        builtLayers++;
-        scheduleLayer();
-      }, { timeout: 350 });
+    function addCanvas(forceFallback) {
+      const next = document.createElement("canvas");
+      next.className = "particle-globe-layer";
+      let nextRenderer = forceFallback ? null : createWebGL(next, points);
+      if (!nextRenderer) {
+        // A canvas that acquired WebGL cannot also acquire a 2D context.
+        const fallback = document.createElement("canvas");
+        fallback.className = "particle-globe-layer";
+        nextRenderer = createCanvas2D(fallback, points);
+        if (!nextRenderer) return;
+        installCanvas(fallback, nextRenderer);
+      } else {
+        next.addEventListener("webglcontextlost", event => {
+          event.preventDefault();
+          if (canvas !== next) return;
+          renderer?.dispose();
+          renderer = null;
+          addCanvas(true);
+          scheduleFrame();
+        });
+        installCanvas(next, nextRenderer);
+      }
     }
 
-    function activate() {
-      if (!modal.open || document.hidden) return;
-      glow.classList.add("particle-running");
-      scheduleLayer();
+    function installCanvas(next, nextRenderer) {
+      if (canvas) canvas.remove();
+      canvas = next;
+      renderer = nextRenderer;
+      canvasSize = canvasRatio = 0;
+      budget = createDrawBudget(renderer.fallback);
+      glow.append(canvas);
+      resizeCanvas();
     }
 
-    function reset() {
-      resetPosition();
-      glow.classList.remove("particle-running");
-      if (idle !== null) cancelIdleCallback(idle);
-      idle = null;
+    function scheduleFrame() {
+      if (frame === null && visible()) frame = requestAnimationFrame(render);
     }
 
     function render(timestamp) {
       frame = null;
-      if (!modal.open || document.hidden) {
-        resetPosition();
-        return;
-      }
-
-      const elapsed = Math.max(0, timestamp - previousTime);
+      if (!active) return;
+      const delta = previousTime === null ? 0 : Math.max(0, timestamp - previousTime);
       previousTime = timestamp;
-      const blend = -Math.expm1(-elapsed / smoothingMs);
-      x += (targetX - x) * blend;
-      y += (targetY - y) * blend;
-
-      if (Math.abs(targetX - x) <= settlePixels && Math.abs(targetY - y) <= settlePixels) {
-        x = targetX;
-        y = targetY;
-      } else {
-        frame = requestAnimationFrame(render);
+      if (!reducedMotion) elapsedRotation += delta;
+      if (x !== targetX || y !== targetY) {
+        const blend = reducedMotion ? 1 : -Math.expm1(-delta / smoothingMs);
+        x += (targetX - x) * blend;
+        y += (targetY - y) * blend;
+        if (Math.abs(targetX - x) <= settlePixels && Math.abs(targetY - y) <= settlePixels) {
+          x = targetX;
+          y = targetY;
+        }
+        writePosition();
       }
+      if (renderer && !reducedMotion && budget.observe(delta)) resizeCanvas();
+      if (renderer && (needsDraw || (!reducedMotion && budget.ready(timestamp)))) {
+        // The pitch changes slowly as the shell turns, revealing new angles.
+        renderer.draw(0.00018 * elapsedRotation + 0.45, 0.35 + 0.30 * Math.sin(elapsedRotation * 0.00007));
+        budget.didDraw(timestamp);
+        needsDraw = false;
+      }
+      // This callback has already checked visibility. Avoid repeating the
+      // scheduling and DOM checks on every frame.
+      if ((renderer && !reducedMotion) || x !== targetX || y !== targetY) frame = requestAnimationFrame(render);
+      else previousTime = null;
+    }
 
-      // Both particle textures rotate on their own CSS animation layers.
-      // The pointer follower only translates their enclosing layer.
-      writePosition();
+    function activate() {
+      if (!modal.open || document.hidden) return;
+      active = true;
+      if (renderer) {
+        resizeCanvas();
+        scheduleFrame();
+      } else if (idle === null) {
+        idle = requestIdleCallback(() => {
+          idle = null;
+          if (!visible()) return;
+          if (!points) points = makeParticles();
+          addCanvas(false);
+          scheduleFrame();
+        }, { timeout: 350 });
+      }
+    }
+
+    function reset() {
+      if (!active) return;
+      active = false;
+      if (frame !== null) cancelAnimationFrame(frame);
+      if (idle !== null) cancelIdleCallback(idle);
+      frame = idle = previousTime = null;
+      if (renderer) budget = createDrawBudget(renderer.fallback);
+      if (positioned) glowStyle.transform = "";
+      positioned = false;
+      x = y = targetX = targetY = 0;
     }
 
     modal.addEventListener("pointermove", event => {
-      if (!modal.open || document.hidden || event.pointerType === "touch") return;
-
-      // High-rate input only replaces two coordinates. A single outstanding
-      // frame consumes the latest target, even if many events arrive first.
-      targetX = event.clientX;
-      targetY = event.clientY;
-      if (frame !== null) return;
-      if (x === null) {
-        x = window.innerWidth / 2;
-        y = window.innerHeight / 2;
-      }
+      if (!visible() || event.pointerType === "touch") return;
+      const width = Math.max(0, window.innerWidth);
+      const height = Math.max(0, window.innerHeight);
+      const dx = Math.min(width, Math.max(0, event.clientX)) - width / 2;
+      const dy = Math.min(height, Math.max(0, event.clientY)) - height / 2;
+      const scale = pointerScale(dx, dy);
+      targetX = dx * scale;
+      targetY = dy * scale;
       if (x === targetX && y === targetY) return;
-      previousTime = performance.now();
-      frame = requestAnimationFrame(render);
+      if (frame === null) previousTime = performance.now();
+      scheduleFrame();
     }, { passive: true });
+
+    // The gate resets explicitly before reveal. Also handle a native close
+    // while allowing a dialog that has already been reopened to keep running.
+    modal.addEventListener("close", () => {
+      if (!modal.open) reset();
+    });
 
     document.addEventListener("visibilitychange", () => {
       reset();
@@ -187,7 +471,18 @@
     });
     window.addEventListener("pagehide", reset);
     window.addEventListener("pageshow", activate);
-    window.addEventListener("resize", resizePosition, { passive: true });
+    window.addEventListener("resize", () => {
+      // Offsets remain relative to the new center and cannot exceed maxTravel.
+      if (visible()) {
+        resizeCanvas();
+        if (renderer) scheduleFrame();
+      }
+    }, { passive: true });
+    motionPreference.addEventListener("change", () => {
+      reducedMotion = motionPreference.matches;
+      previousTime = null;
+      if (visible()) scheduleFrame();
+    });
     return { activate, reset };
   }
 

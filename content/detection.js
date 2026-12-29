@@ -124,10 +124,15 @@
       const nextPathname = currentPathname();
       if (nextPathname === routePathname) return false;
       routePathname = nextPathname;
-      resetBadgeReadiness();
-      setBadgeResult("unknown");
-      if (doc.documentElement === root && anchor?.isConnected && anchor.matches?.(inboxSelector) &&
-          samePath(pathFromAnchor(anchor), anchorPath)) {
+      // A SPA route can change while the very same navigation link remains
+      // mounted. Preserve its observed positive only if its entire path is
+      // continuous. Replacement/reparenting still invalidates readiness.
+      const continuous = doc.documentElement === root && anchor?.isConnected && anchor.matches?.(inboxSelector) &&
+        samePath(pathFromAnchor(anchor), anchorPath) && !pathWasRemoved(ancestorObserver?.takeRecords() ?? []);
+      if (!continuous) {
+        resetBadgeReadiness();
+        setBadgeResult("unknown");
+      } else {
         readBadge();
       }
       return true;
@@ -371,6 +376,13 @@
       rootObserver?.disconnect();
       globalThis.removeEventListener?.("popstate", onPopState);
       if (stopCurrent === stop) stopCurrent = null;
+    };
+    stop.reconcile = () => {
+      if (stopped) return;
+      resetForRouteChange();
+      reconcileRoot();
+      reconcileCurrentAnchor();
+      if (anchor) readBadge();
     };
     stopCurrent = stop;
     return stop;

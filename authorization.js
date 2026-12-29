@@ -152,6 +152,7 @@
       durable.dmMode = "CHECKING";
       durable.checkingDeadline = ctx.nativeLeaseDeadline;
       durable.dmDeadline = null;
+      durable.dmDurationMs = null;
     }
     if (Number.isFinite(ctx.latestReliableAt)) durable.reliableObservationAt = ctx.latestReliableAt;
     if (ctx.nativeLeaseBoundary !== null) durable.nativeLeaseBoundary = ctx.nativeLeaseBoundary;

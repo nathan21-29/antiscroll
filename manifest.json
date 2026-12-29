@@ -33,6 +33,7 @@
       "js": [
         "content/glow.js",
         "content/gate.js",
+        "content/countdown.js",
         "content/detection.js",
         "shared/observation.js",
         "content/observation-session.js",

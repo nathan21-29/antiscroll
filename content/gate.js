@@ -44,12 +44,18 @@
         padding: 0;
         border: 0;
         overflow: auto;
+        overflow-x: clip;
         overscroll-behavior: contain;
         background: inherit;
         color: inherit;
-        font: inherit;
+        font: 400 1rem/1.5 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
+        -moz-osx-font-smoothing: grayscale;
       }
-      dialog[open] { display: grid; place-items: center; }
+      dialog[open] {
+        display: grid;
+        grid-template-rows: auto 1fr;
+        place-items: center;
+      }
       dialog::backdrop { background: transparent; }
       .glow-viewport {
         position: fixed;
@@ -60,11 +66,11 @@
       }
       .cursor-glow {
         position: absolute;
-        top: 0;
-        left: 0;
+        top: 50%;
+        left: 50%;
         width: min(90vmin, 52rem);
         aspect-ratio: 1;
-        transform: translate3d(50vw, 50vh, 0) translate(-50%, -50%);
+        translate: -50% -50%;
         background: radial-gradient(circle closest-side,
           rgb(240 211 201 / 8%), rgb(240 211 201 / 3%) 52%,
           transparent 100%);
@@ -75,20 +81,7 @@
         inset: 0;
         width: 100%;
         height: 100%;
-        opacity: .9;
-        animation: particle-spin 33s linear infinite paused;
-        will-change: transform;
-      }
-      .particle-globe-layer:nth-child(2) {
-        opacity: .78;
-        animation-duration: 47s;
-        animation-direction: reverse;
-      }
-      dialog[open] .particle-running .particle-globe-layer {
-        animation-play-state: running;
-      }
-      @keyframes particle-spin {
-        to { transform: rotate(1turn); }
+        pointer-events: none;
       }
       section {
         position: relative;
@@ -108,11 +101,15 @@
         gap: .5rem;
       }
       .brand {
-        margin: 0 0 1.25rem;
-        color: var(--accent);
-        font-size: .85rem;
-        font-weight: 650;
-        letter-spacing: .03em;
+        position: relative;
+        z-index: 1;
+        justify-self: start;
+        align-self: start;
+        margin: clamp(.5rem, 2vh, 1.25rem) clamp(1rem, 2vw, 1.5rem) 0;
+        color: var(--muted);
+        font-size: .75rem;
+        font-weight: 400;
+        letter-spacing: .025em;
       }
       h1 {
         margin: 0 0 .65rem;
@@ -123,18 +120,28 @@
         text-shadow: 0 2px 12px #000;
       }
       p { margin: 0 0 1.75rem; }
-      #gate-status { color: var(--muted); text-shadow: 0 1px 8px #000; }
+      #gate-status { color: var(--muted); line-height: 1.55; text-shadow: 0 1px 8px #000; }
       button {
         max-width: 100%;
         padding: .7rem 1.1rem;
-        border: 1px solid #73645f;
-        border-radius: 8px;
-        background: var(--surface);
+        border: 1px solid #806e68;
+        border-radius: 10px;
+        background: #252120;
         color: var(--accent);
         font: inherit;
         cursor: pointer;
       }
-      button:hover { background: #48403d; }
+      button:hover:not(:disabled) { background: #48403d; border-color: #b9aaa6; }
+      button:active:not(:disabled) { background: #534640; }
+      button.gate-primary {
+        background: var(--accent);
+        border-color: transparent;
+        color: #000;
+        font-weight: 600;
+      }
+      button.gate-primary:hover { background: #f8e3dd; border-color: transparent; }
+      button.gate-primary:active { background: #dec0b6; }
+      button:disabled { cursor: default; }
       button[hidden] { display: none !important; }
       :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
       h1:focus-visible { outline: none; }
@@ -154,10 +161,6 @@
         row-gap: clamp(.35rem, 1.5vh, 1rem);
       }
       section:has(.challenge-active) .gate-intro { min-width: 0; }
-      section:has(.challenge-active) .brand {
-        margin: 0 0 .15rem;
-        font-size: .75rem;
-      }
       section:has(.challenge-active) h1 {
         margin: 0 0 .15rem;
         font-size: clamp(1.4rem, 3.5vh, 2.25rem);
@@ -177,29 +180,38 @@
       }
       @media (max-height: 620px) {
         section { padding-block: clamp(.75rem, 3vh, 1.25rem); }
-        .brand { margin-bottom: .55rem; }
         h1 { font-size: clamp(1.7rem, 5.5vmin, 2.6rem); margin-bottom: .45rem; }
         #gate-status { margin-bottom: .9rem; }
         button { padding: .55rem .85rem; }
       }
       @media (max-height: 620px) {
+        dialog:has(.challenge-active) .brand {
+          margin-top: .2rem;
+          line-height: 1;
+        }
         section:has(.challenge-active) {
-          padding-block: .35rem;
+          padding-block: .2rem;
           row-gap: .25rem;
         }
-        section:has(.challenge-active) .brand { font-size: .7rem; }
         section:has(.challenge-active) h1 { font-size: 1.35rem; }
         section:has(.challenge-active) #gate-status { font-size: .8rem; }
         section:has(.challenge-active) .gate-actions button { padding: .4rem .65rem; }
       }
       @media (max-height: 480px) and (min-width: 720px) {
+        dialog[open]:has(.challenge-active) { grid-template-rows: 1fr; }
+        dialog:has(.challenge-active) .brand {
+          position: absolute;
+          top: .5rem;
+          left: clamp(1rem, 2vw, 1.5rem);
+          margin: 0;
+        }
         section:has(.challenge-active) .gate-intro {
           display: flex;
           flex-wrap: wrap;
           align-items: baseline;
           gap: .2rem .7rem;
+          padding-left: 5.25rem;
         }
-        section:has(.challenge-active) .brand,
         section:has(.challenge-active) h1 { margin: 0; }
       }
       @media (max-width: 420px) {
@@ -217,6 +229,11 @@
     glow.className = "cursor-glow";
     glowViewport.append(glow);
     glowEffect = AntiScrollGlow.mount(modal, glow);
+    // Removing the open attribute directly does not dispatch a close event.
+    // Observe just this dialog so animation can stop without polling the DOM.
+    new MutationObserver(() => {
+      if (!modal.open) glowEffect.reset();
+    }).observe(modal, { attributes: true, attributeFilter: ["open"] });
 
     panel = document.createElement("section");
     modal.setAttribute("aria-labelledby", "gate-heading");
@@ -238,6 +255,7 @@
 
     const leave = document.createElement("button");
     leave.type = "button";
+    leave.className = "gate-primary";
     leave.textContent = "Leave Instagram";
     leave.addEventListener("click", () => location.replace("about:blank"));
 
@@ -252,13 +270,14 @@
 
     const intro = document.createElement("div");
     intro.className = "gate-intro";
-    intro.append(brand, heading, status);
+    intro.append(heading, status);
     const actions = document.createElement("div");
     actions.className = "gate-actions";
     actions.append(leave, recovery);
     panel.append(intro, actions);
-    modal.append(glowViewport, panel);
+    modal.append(glowViewport, brand, panel);
     shadow.append(modal);
+    void loadGateFont();
 
     // Native controls retain their default actions while events from the gate
     // stay out of Instagram's delegated event handlers.
@@ -385,7 +404,7 @@
   // authorization must be reconciled before it becomes visible again.
   window.addEventListener("pagehide", () => cover());
 
-  async function loadChallengeFont(container) {
+  async function loadGateFont() {
     if (fontRequested) return;
     fontRequested = true;
     try {
@@ -399,7 +418,7 @@
       });
       const loaded = await face.load();
       document.fonts.add(loaded);
-      container.dispatchEvent(new Event("antiscroll-font-ready"));
+      panel?.querySelector(".antiscroll-challenge")?.dispatchEvent(new Event("antiscroll-font-ready"));
     } catch {
       // The challenge remains usable with the system sans-serif fallback.
     }
@@ -410,17 +429,9 @@
   function mountChallenge(callbacks) {
     if (!host) createGate();
     const challenge = AntiScrollChallengeUI.mount(panel, callbacks);
-    const container = panel.querySelector(".antiscroll-challenge");
-    // Load the packaged font only when the user actually opens the challenge.
-    // The fallback remains usable if font loading fails during extension reload.
-    if (container && !fontRequested) {
-      const observer = new MutationObserver(() => {
-        if (!container.classList.contains("challenge-active")) return;
-        observer.disconnect();
-        void loadChallengeFont(container);
-      });
-      observer.observe(container, { attributes: true, attributeFilter: ["class"] });
-    }
+    // Font loading may finish before or after the challenge mounts.
+    // Its normal measurement path also handles the system-font fallback.
+    void loadGateFont();
     return challenge;
   }
 

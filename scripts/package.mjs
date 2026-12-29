@@ -15,6 +15,7 @@ const productionFiles = [
   "authorization.js",
   "content/challenge.js",
   "content/controller.js",
+  "content/countdown.js",
   "content/detection.js",
   "content/gate.js",
   "content/glow.js",

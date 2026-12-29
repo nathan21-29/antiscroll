@@ -13,15 +13,20 @@
       dmMode: "CHECKING",
       checkingDeadline: now + checkingDurationMs,
       dmDeadline: null,
+      dmDurationMs: null,
+      pendingRead: false,
       fullDeadline: null,
+      fullDurationMs: null,
       updatedAt: now,
     });
   }
 
-  function setDM(state, mode, deadline = null) {
+  function setDM(state, mode, deadline = null, duration = null) {
     state.dmMode = mode;
     state.checkingDeadline = null;
     state.dmDeadline = deadline;
+    state.dmDurationMs = duration;
+    if (mode !== "TEMP_DM") state.pendingRead = false;
   }
 
   function blocked(now) {
@@ -42,12 +47,18 @@
     if (!value || value.version !== version || !unreadKinds.has(value.unread) ||
         !dmModes.has(value.dmMode) || !time(value.updatedAt) ||
         !optionalTime(value.checkingDeadline) || !optionalTime(value.dmDeadline) ||
-        !optionalTime(value.fullDeadline)) return false;
+        !optionalTime(value.fullDeadline) ||
+        (value.pendingRead !== undefined && typeof value.pendingRead !== "boolean") ||
+        (value.pendingRead === true && value.dmMode !== "TEMP_DM")) return false;
 
     const checking = value.dmMode === "CHECKING";
     const timed = value.dmMode === "DM_GRACE" || value.dmMode === "TEMP_DM";
     if (checking !== (value.checkingDeadline !== null) || timed !== (value.dmDeadline !== null)) return false;
     const maxDurationMs = AntiScrollSettings.durationLimits.max * 1000;
+    for (const [duration, deadline] of [[value.dmDurationMs, value.dmDeadline], [value.fullDurationMs, value.fullDeadline]]) {
+      if (duration !== undefined && (deadline === null ? duration !== null :
+          !Number.isSafeInteger(duration) || duration <= 0 || duration > maxDurationMs)) return false;
+    }
     if (value.checkingDeadline > value.updatedAt + checkingDurationMs ||
         value.dmDeadline > value.updatedAt + maxDurationMs ||
         value.fullDeadline > value.updatedAt + maxDurationMs) return false;
@@ -58,13 +69,16 @@
   }
 
   function reconcile(state, now, settings) {
-    if (state.fullDeadline !== null && now >= state.fullDeadline) state.fullDeadline = null;
+    if (state.fullDeadline !== null && now >= state.fullDeadline) {
+      state.fullDeadline = null;
+      state.fullDurationMs = null;
+    }
 
     if (state.dmMode === "CHECKING" && now >= state.checkingDeadline) {
       // Anchor the fallback to the end of checking. Delayed alarms, sleep and
       // restart cannot shift this window forward.
       const deadline = state.checkingDeadline + settings.graceSeconds * 1000;
-      if (now < deadline) setDM(state, "TEMP_DM", deadline);
+      if (now < deadline) setDM(state, "TEMP_DM", deadline, settings.graceSeconds * 1000);
       else setDM(state, "BLOCKED");
     } else if (state.dmDeadline !== null && now >= state.dmDeadline) {
       setDM(state, "BLOCKED");
@@ -81,7 +95,12 @@
       dmMode: value.dmMode,
       checkingDeadline: value.checkingDeadline,
       dmDeadline: value.dmDeadline,
+      dmDurationMs: value.dmDurationMs ?? (value.dmDeadline === null ? null :
+        Math.max(value.dmDeadline - now, AntiScrollSettings.normalize(settings).graceSeconds * 1000)),
+      pendingRead: value.pendingRead === true,
       fullDeadline: value.fullDeadline,
+      fullDurationMs: value.fullDurationMs ?? (value.fullDeadline === null ? null :
+        Math.max(value.fullDeadline - now, AntiScrollSettings.normalize(settings).browseSeconds * 1000)),
       updatedAt: now,
     };
     if (state.dmMode === "DM_UNREAD") {
@@ -101,15 +120,16 @@
     if (kind === "positive") {
       setDM(state, "DM_UNREAD");
     } else if (kind === "zero") {
-      if (state.dmMode === "DM_UNREAD") {
-        setDM(state, "DM_GRACE", now + settings.graceSeconds * 1000);
+      if (state.dmMode === "DM_UNREAD" || (state.dmMode === "TEMP_DM" && state.pendingRead)) {
+        setDM(state, "DM_GRACE", now + settings.graceSeconds * 1000, settings.graceSeconds * 1000);
       } else if (state.dmMode !== "DM_GRACE") {
         setDM(state, "BLOCKED");
       }
     } else if (state.dmMode === "DM_UNREAD") {
       // Losing initialized evidence ends the indefinite unread grant. A single
       // fallback is available until another reliable positive is established.
-      setDM(state, "TEMP_DM", now + settings.graceSeconds * 1000);
+      setDM(state, "TEMP_DM", now + settings.graceSeconds * 1000, settings.graceSeconds * 1000);
+      state.pendingRead = true;
     }
   }
 
@@ -123,10 +143,12 @@
       applyObservation(state, event.kind, now, settings);
     } else if (event?.type === "activity" && state.dmMode === "DM_GRACE" && state.unread === "zero") {
       state.dmDeadline = now + settings.graceSeconds * 1000;
+      state.dmDurationMs = settings.graceSeconds * 1000;
     } else if (event?.type === "start-full" && state.fullDeadline === null) {
       // The background dispatches this event only after validating the timed
       // challenge and the explicit start action. An active grant is immutable.
       state.fullDeadline = now + settings.browseSeconds * 1000;
+      state.fullDurationMs = settings.browseSeconds * 1000;
     }
 
     if (Object.keys(state).every(key => state[key] === previous[key])) return previous;
@@ -147,6 +169,8 @@
       dmMode,
       dmDeadline,
       fullDeadline,
+      dmDurationMs: dmDeadline === null ? null : state.dmDurationMs,
+      fullDurationMs: fullDeadline === null ? null : state.fullDurationMs,
     });
   }
 

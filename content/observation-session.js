@@ -66,11 +66,18 @@
   }
 
   function reconcileEpisode() {
-    if (pathname !== location.pathname || (root && root !== document.documentElement)) {
+    if (root && root !== document.documentElement) {
       resetEpisode();
       return true;
-    } else {
-      root = document.documentElement;
+    }
+    root = document.documentElement;
+    if (pathname !== location.pathname) {
+      pathname = location.pathname;
+      // Discard native requests from the previous route without discarding
+      // continuous DOM evidence from the same document.
+      acceptNativeSince = Date.now() + 1;
+      clearNativeLease();
+      publish(session.expireNativePositive(performance.now()), 0);
     }
     return false;
   }
@@ -79,9 +86,11 @@
   // Reacquire DOM evidence synchronously once the controller sees that change.
   function reconcile() {
     if (!active) return false;
+    const routeChanged = pathname !== location.pathname;
     if (!reconcileEpisode()) {
+      stopBadge?.reconcile?.();
       expireNativeLease();
-      return false;
+      return routeChanged;
     }
     stopBadge?.();
     stopBadge = AntiScrollDetection.start(onBadge);

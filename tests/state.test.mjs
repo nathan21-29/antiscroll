@@ -112,6 +112,35 @@ test('loss of reliable unread evidence is bounded and unknown during grace prese
   assert.equal(activity(knownGrace, now + 6).dmDeadline, now + 6 + 180_000);
 });
 
+test('a verified read after transient unknown starts grace once, within the fallback window', () => {
+  const settings = { graceSeconds: 5, browseSeconds: 10 };
+  const positive = observe(create(now), 'positive', now + 1, settings);
+  const unknown = observe(positive, 'unknown', now + 2, settings);
+  assert.equal(unknown.pendingRead, true);
+  const restored = restore(JSON.parse(JSON.stringify(unknown)), now + 3, settings);
+  const grace = observe(restored, 'zero', now + 4, settings);
+  assert.equal(grace.dmMode, 'DM_GRACE');
+  assert.equal(grace.dmDeadline, now + 5004);
+  assert.equal(grace.dmDurationMs, 5000);
+  assert.equal(observe(grace, 'zero', now + 5, settings), grace);
+  const expired = tick(unknown, unknown.dmDeadline, settings);
+  assert.equal(observe(expired, 'zero', unknown.dmDeadline + 1, settings).dmMode, 'BLOCKED');
+  const initialFallback = tick(create(now), checkingDeadline, settings);
+  assert.equal(observe(initialFallback, 'zero', checkingDeadline + 1, settings).dmMode, 'BLOCKED');
+});
+
+test('timed grant durations survive settings changes and restart', () => {
+  const settings = { graceSeconds: 5, browseSeconds: 10 };
+  const positive = observe(create(now), 'positive', now + 1, settings);
+  const grace = observe(positive, 'zero', now + 2, settings);
+  const full = startFull(grace, now + 3, settings);
+  const restored = restore(JSON.parse(JSON.stringify(full)), now + 4, { graceSeconds: 1, browseSeconds: 1 });
+  const view = snapshot(restored, now + 4);
+  assert.equal(view.dmDurationMs, 5000);
+  assert.equal(view.fullDurationMs, 10000);
+  assert.equal(snapshot(tick(restored, full.fullDeadline, settings), full.fullDeadline).fullDurationMs, null);
+});
+
 test('full browsing has precedence through its fixed deadline while independent DM state evolves', () => {
   const blocked = observe(create(now), 'zero', now + 1);
   const full = startFull(blocked, now + 2, { browseSeconds: 60, graceSeconds: 5 });

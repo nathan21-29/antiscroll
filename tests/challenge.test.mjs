@@ -380,12 +380,16 @@ test('typing updates word progress and accuracy while the keymap reacts to press
   await ui.input.dispatch('keydown', { key: wrong, getModifierState: name => name === 'CapsLock' });
   assert.match(keyFor(wrong).className, /challenge-wrong/);
   const caps = ui.container.find(node => node.textContent === 'Caps Lock is on.');
-  assert.equal(caps.hidden, false);
+  assert.equal(caps.getAttribute('aria-hidden'), 'false');
+  assert.match(caps.className, /warning-visible/);
   await ui.input.dispatch('blur');
-  assert.equal(ui.warnings.hidden, false);
+  assert.equal(ui.warnings.getAttribute('aria-hidden'), 'false');
+  assert.match(ui.warnings.className, /warning-visible/);
+  assert.equal(caps.getAttribute('aria-hidden'), 'false', 'both warnings can be visible');
   assert.doesNotMatch(keyFor(wrong).className, /challenge-pressed|challenge-wrong/);
   await ui.input.dispatch('focus');
-  assert.equal(ui.warnings.hidden, true);
+  assert.equal(ui.warnings.getAttribute('aria-hidden'), 'true');
+  assert.doesNotMatch(ui.warnings.className, /warning-visible/);
 
   const firstWord = ui.challenge.prompt.split(' ')[0];
   ui.input.value = firstWord + ' ?';

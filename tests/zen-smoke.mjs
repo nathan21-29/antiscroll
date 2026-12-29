@@ -225,8 +225,10 @@ async function assertTapeMotion(context) {
   const samples = JSON.parse(raw);
   const first = samples[0], last = samples.at(-1);
   assert.ok(Math.abs(last - first) > 1, 'typing should move the track');
-  assert.ok(samples.some(value => value > Math.min(first, last) + .2 && value < Math.max(first, last) - .2),
-    `typing should interpolate the track transform: ${JSON.stringify(samples)}`);
+  if (!reducedMotion) {
+    assert.ok(samples.some(value => value > Math.min(first, last) + .2 && value < Math.max(first, last) - .2),
+      `typing should interpolate the track transform: ${JSON.stringify(samples)}`);
+  }
   assert.equal(await evaluate(context, `${gateShadow}.querySelector('.challenge-keyboard').dataset.pressed`), 'x',
     'keyboard must show the pressed lowercase key during a trusted keydown');
   assert.equal(await evaluate(context, `${gateShadow}.querySelector('.challenge-keyboard').dataset.wrong`), 'true',
@@ -281,26 +283,36 @@ async function readGateLayout(context) {
     const glow = shadow.querySelector('.cursor-glow');
     const rect = glow.getBoundingClientRect();
     const dialogRect = dialog.getBoundingClientRect();
+    const brand = shadow.querySelector('.brand').getBoundingClientRect();
+    const panel = shadow.querySelector('section').getBoundingClientRect();
+    const heading = shadow.querySelector('h1').getBoundingClientRect();
     const layers = Array.from(shadow.querySelectorAll('.particle-globe-layer'));
     return JSON.stringify({ width: innerWidth, height: innerHeight,
       scrollWidth: dialog.scrollWidth, clientWidth: dialog.clientWidth,
       scrollHeight: dialog.scrollHeight, clientHeight: dialog.clientHeight,
       dialog: { x: dialogRect.x, y: dialogRect.y, width: dialogRect.width, height: dialogRect.height },
+      brand: { x: brand.x, y: brand.y, bottom: brand.bottom, right: brand.right },
+      panelTop: panel.top,
+      headingLeft: heading.left,
       globe: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, width: rect.width, height: rect.height },
-      layers: layers.map(layer => getComputedStyle(layer).animationPlayState),
-      active: glow.classList.contains('particle-running'),
+      layers: layers.map(layer => ({ width: layer.width, height: layer.height })),
+      active: layers.length === 1 && layers[0].width > 1,
       input: shadow.getElementById('antiscroll-typing-input')?.value ?? null,
     });
   })()`));
 }
 
 async function assertGateLayout(context, viewport, { challenge = false, centered = false } = {}) {
-  await waitForValue(context, `Array.from(${gateShadow}.querySelectorAll('.particle-globe-layer')).length === 2`, Boolean,
-    'particle layers did not remain available');
+  await waitForValue(context, `Boolean(${gateShadow}.querySelector('.particle-globe-layer')?.width > 1)`, Boolean,
+    'projected globe did not remain available');
   const layout = await readGateLayout(context);
   const label = `${viewport.width}x${viewport.height}${challenge ? ' challenge' : ' blocked'}`;
   assert.equal(layout.width, viewport.width, label);
   assert.equal(layout.height, viewport.height, label);
+  assert.ok(layout.brand.x >= 0 && layout.brand.x <= 24 &&
+    layout.brand.y >= 0 && layout.brand.y <= 20 &&
+    (layout.brand.bottom <= layout.panelTop + 1 || layout.brand.right < layout.headingLeft),
+  `${label}: branding should sit separately in the upper-left corner`);
   assert.ok(layout.scrollWidth <= layout.clientWidth + 1, `${label}: horizontal overflow ${JSON.stringify(layout)}`);
   assert.ok(Math.abs(layout.dialog.x) <= 1 && Math.abs(layout.dialog.y) <= 1 &&
     Math.abs(layout.dialog.width - viewport.width) <= 1 && Math.abs(layout.dialog.height - viewport.height) <= 1,
@@ -312,7 +324,8 @@ async function assertGateLayout(context, viewport, { challenge = false, centered
   if (centered) assert.ok(Math.abs(layout.globe.x - viewport.width / 2) < 1 &&
     Math.abs(layout.globe.y - viewport.height / 2) < 1, `${label}: globe was not centered ${JSON.stringify(layout.globe)}`);
   assert.equal(layout.active, true, `${label}: globe inactive`);
-  assert.deepEqual(layout.layers, ['running', 'running'], `${label}: particle animation paused`);
+  assert.equal(layout.layers.length, 1, `${label}: expected one projected globe`);
+  assert.equal(layout.layers[0].width, layout.layers[0].height, `${label}: globe canvas must be square`);
   if (['600x720', '1200x360', '960x540'].includes(`${viewport.width}x${viewport.height}`)) {
     console.log(`LAYOUT ${label}: outer scroll ${layout.scrollWidth}x${layout.scrollHeight}, client ${layout.clientWidth}x${layout.clientHeight}`);
     assert.ok(layout.scrollHeight <= layout.clientHeight + 1, `${label}: unexpected outer vertical scrolling`);
@@ -356,8 +369,13 @@ async function assertPointerFollows(context, viewport, point = {
     const shadow = ${gateShadow};
     const glow = shadow.querySelector('.cursor-glow').getBoundingClientRect();
     const event = JSON.parse(shadow.querySelector('dialog').dataset.smokePointer || 'null');
+    const dx = glow.x + glow.width / 2 - innerWidth / 2;
+    const dy = glow.y + glow.height / 2 - innerHeight / 2;
+    const expectedX = ${point.x} - innerWidth / 2, expectedY = ${point.y} - innerHeight / 2;
+    const direction = expectedX === 0 && expectedY === 0 ? Math.hypot(dx, dy) < 1 :
+      dx * expectedX > 0 && dy * expectedY > 0;
     return Boolean(event?.trusted && event.x === ${point.x} && event.y === ${point.y} &&
-      Math.abs(glow.x + glow.width / 2 - ${point.x}) < 1 && Math.abs(glow.y + glow.height / 2 - ${point.y}) < 1);
+      direction && Math.hypot(dx, dy) <= 37);
   })()`, Boolean, `trusted pointer did not move globe in ${viewport.width}x${viewport.height}`);
 }
 
@@ -461,6 +479,16 @@ try {
       response.write('<!doctype html><html><head><title>Instagram synthetic authorization fixture</title></head>');
       setTimeout(() => {
         const threadMarkup = url.pathname === '/direct/t/smoke-thread/' ? `<article role="article" aria-labelledby="shared-message-label" tabindex="0"><span id="shared-message-label">Shared post in this conversation</span><a id="shared-media" href="/p/example/">Open shared post</a></article>` : '';
+        const inboxMarkup = url.pathname === '/direct/inbox/' ? `<a id="smoke-conversation" href="/direct/t/smoke-thread/">Open unread conversation</a>` : '';
+        const inboxScript = url.pathname === '/direct/inbox/' ? `document.addEventListener('click', event => {
+          const link = event.target.closest('#smoke-conversation');
+          if (!link) return;
+          event.preventDefault();
+          document.documentElement.setAttribute('data-smoke-read-click-trusted', String(event.isTrusted));
+          history.pushState({}, '', link.href);
+          dispatchEvent(new PopStateEvent('popstate'));
+          setTimeout(() => document.querySelector('#messages-badge')?.remove(), 20);
+        });` : '';
         const threadScript = url.pathname === '/direct/t/smoke-thread/' ? `document.addEventListener('click', event => {
           const anchor = event.target.closest('#shared-media');
           if (!anchor) return;
@@ -476,9 +504,10 @@ try {
           const bytes = Array.from(new Uint8Array(await response.arrayBuffer()));
           document.documentElement.setAttribute('data-smoke-discovery-response', JSON.stringify(bytes));
         });` : '';
-        response.end(`<body style="visibility:visible !important;opacity:1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span data-label>Messages</span><span id="messages-badge"></span></a><a href="/explore/">Explore</a></nav><p>Synthetic page</p>${threadMarkup}</main><script>
+        response.end(`<body style="visibility:visible !important;opacity:1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span data-label>Messages</span><span id="messages-badge"></span></a><a href="/explore/">Explore</a></nav><p>Synthetic page</p>${inboxMarkup}${threadMarkup}</main><script>
           requestAnimationFrame(() => document.documentElement.setAttribute('data-smoke-first-frame', JSON.stringify({bodyVisibility:getComputedStyle(document.body).visibility,bodyOpacity:getComputedStyle(document.body).opacity,gatePresent:Boolean(document.querySelector('#antiscroll-gate'))})));
           ${threadScript}
+          ${inboxScript}
         </script></body></html>`);
       }, url.pathname === '/' ? slowBodyMs : 0);
       return;
@@ -547,6 +576,14 @@ try {
   ]) {
     await cp(path.join(repoRoot, file), path.join(fixtureExtensionPath, file));
   }
+  // Record draw submissions in the test copy only, using the same animation
+  // timestamp as the production scheduler (no GPU synchronization/readback).
+  const glowPath = path.join(fixtureExtensionPath, 'content/glow.js');
+  const glowSource = await readFile(glowPath, 'utf8');
+  const measuredGlow = glowSource.replace('budget.didDraw(timestamp);',
+    'budget.didDraw(timestamp); globalThis.antiScrollSmokeDraw?.(timestamp);');
+  assert.notEqual(measuredGlow, glowSource);
+  await writeFile(glowPath, measuredGlow);
   // Change only the test copy's origin allowlist so the actual observation
   // adapter and sender can operate on a local fixture without Instagram data.
   const graphSource = await readFile(path.join(repoRoot, 'shared/graphql.js'), 'utf8');
@@ -573,18 +610,22 @@ try {
   // Capture only timing for the real isolated-world animation callback. GPU
   // composition and display presentation are outside these CPU measurements.
   const nativeFrame = requestAnimationFrame.bind(window);
-  let frameTimings = null;
+  let frameTimings = null, callbackTimes = null, drawTimes = null;
+  globalThis.antiScrollSmokeDraw = timestamp => drawTimes?.push(timestamp);
   globalThis.requestAnimationFrame = callback => nativeFrame(timestamp => {
     if (!frameTimings) return callback(timestamp);
     const start = performance.now();
     callback(timestamp);
     frameTimings.push(performance.now() - start);
+    callbackTimes.push(timestamp);
   });
   document.addEventListener('antiscroll-smoke-globe-timing', event => {
-    if (event.detail === 'start') frameTimings = [];
+    if (event.detail === 'start') { frameTimings = []; callbackTimes = []; drawTimes = []; }
     if (event.detail === 'stop') {
       document.documentElement.setAttribute('data-smoke-globe-timings', JSON.stringify(frameTimings));
+      document.documentElement.setAttribute('data-smoke-globe-cadence', JSON.stringify({ callbackTimes, drawTimes }));
       frameTimings = null;
+      drawTimes = callbackTimes = null;
     }
   });
   document.addEventListener('antiscroll-smoke-command', event => {
@@ -838,34 +879,27 @@ try {
     const glow = shadow.querySelector('.cursor-glow');
     return JSON.stringify({ root: getComputedStyle(document.documentElement).backgroundColor,
       dialog: getComputedStyle(dialog).backgroundColor,
-      accent: getComputedStyle(shadow.querySelector('.brand')).color,
+      accent: getComputedStyle(dialog).getPropertyValue('--accent').trim(),
+      brandColor: getComputedStyle(shadow.querySelector('.brand')).color,
       gradient: getComputedStyle(glow).backgroundImage,
       hitTesting: getComputedStyle(glow.parentElement).pointerEvents,
       reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches });
   })()`));
   assert.equal(theme.root, 'rgb(0, 0, 0)');
   assert.equal(theme.dialog, 'rgb(0, 0, 0)');
-  assert.equal(theme.accent, 'rgb(240, 211, 201)');
+  assert.equal(theme.accent, '#f0d3c9');
+  assert.equal(theme.brandColor, 'rgb(185, 170, 166)');
   assert.match(theme.gradient, /radial-gradient/);
   assert.equal(theme.hitTesting, 'none');
   assert.equal(theme.reducedMotion, reducedMotion, 'fixture motion preference');
   await command('browsingContext.activate', { context });
-  const particleLayersExpression = "document.querySelector('#antiscroll-gate').shadowRoot.querySelectorAll('.particle-globe-layer')";
-  await waitForValue(context, `${particleLayersExpression}.length`, value => value === 2, 'particle textures did not rasterize');
-  const readParticleStyle = `JSON.stringify(Array.from(${particleLayersExpression}, layer => ({
-    transform: getComputedStyle(layer).transform, state: getComputedStyle(layer).animationPlayState,
-    width: layer.width, height: layer.height,
-  })))`;
-  const firstRotations = JSON.parse(await evaluate(context, readParticleStyle));
-  await delay(150);
-  const nextRotations = JSON.parse(await evaluate(context, readParticleStyle));
-  for (let i = 0; i < 2; i++) {
-    assert.equal(nextRotations[i].state, 'running');
-    assert.equal(nextRotations[i].width, 640);
-    assert.equal(nextRotations[i].height, 640);
-    assert.notEqual(nextRotations[i].transform, firstRotations[i].transform, 'each particle layer rotates');
-  }
-  assert.notEqual(nextRotations[0].transform, nextRotations[1].transform, 'layers move independently');
+  const particleCanvas = "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.particle-globe-layer')";
+  await waitForValue(context, `Boolean(${particleCanvas}?.width > 1)`, Boolean, 'projected globe did not initialize');
+  const canvasSize = JSON.parse(await evaluate(context, `JSON.stringify({
+    width: ${particleCanvas}.width, height: ${particleCanvas}.height,
+  })`));
+  assert.ok(canvasSize.width > 1 && canvasSize.width <= 1024);
+  assert.equal(canvasSize.width, canvasSize.height);
   await evaluate(context, `(() => {
     const dialog = document.querySelector('#antiscroll-gate').shadowRoot.querySelector('dialog');
     dialog.addEventListener('pointermove', event => {
@@ -884,21 +918,40 @@ try {
     const glow = shadow.querySelector('.cursor-glow');
     const rect = glow.getBoundingClientRect();
     return JSON.stringify({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2,
+      width: innerWidth, height: innerHeight,
       transform: glow.style.transform, hidden: document.hidden,
       reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
       pointer: JSON.parse(shadow.querySelector('dialog').dataset.smokePointer || 'null') });
   })()`, value => {
     const state = JSON.parse(value);
-    return state.pointer?.trusted && Math.abs(state.x - 40) < 1 && Math.abs(state.y - 100) < 1;
-  }, 'cursor glow did not follow the real pointer');
+    const dx = state.x - state.width / 2;
+    const dy = state.y - state.height / 2;
+    return state.pointer?.trusted && dx < 0 && dy < 0 && Math.hypot(dx, dy) <= 37;
+  }, 'cursor glow did not lean toward the real pointer');
+  // Normal motion keeps drawing after the pointer settles. Give the headless
+  // compositor time to deliver frames before collecting CPU samples.
+  if (!reducedMotion) await delay(2000);
   const timings = JSON.parse(await evaluate(context, `(() => {
     document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-timing', { detail: 'stop' }));
     return document.documentElement.getAttribute('data-smoke-globe-timings');
   })()`));
-  assert.ok(timings.length > 5, 'pointer animation callback samples were captured');
+  assert.ok(timings.length >= (reducedMotion ? 1 : 6), 'animation callback samples were captured');
   timings.sort((a, b) => a - b);
   const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
-  console.log(`PASS particle globe: two rotating textures, real cursor tracking and ${timings.length} animation callback samples (p95 ${p95.toFixed(3)} ms, max ${timings.at(-1).toFixed(3)} ms CPU)`);
+  console.log(`PASS projected globe: ${canvasSize.width}px canvas, bounded real cursor motion and ${timings.length} animation callback samples (p95 ${p95.toFixed(3)} ms, max ${timings.at(-1).toFixed(3)} ms CPU)`);
+  if (!reducedMotion) {
+    const cadence = JSON.parse(await evaluate(context, "document.documentElement.getAttribute('data-smoke-globe-cadence')"));
+    assert.ok(cadence.drawTimes.length >= 6, 'globe submits repeated rotation draws');
+    assert.ok(cadence.drawTimes.length <= cadence.callbackTimes.length, 'at most one draw per animation callback');
+    const drawIntervals = cadence.drawTimes.slice(1).map((time, i) => time - cadence.drawTimes[i]);
+    assert.ok(drawIntervals.every(interval => interval > 0), 'no catch-up draw bursts');
+    drawIntervals.sort((a, b) => a - b);
+    const average = drawIntervals.reduce((sum, interval) => sum + interval, 0) / drawIntervals.length;
+    const p99Interval = drawIntervals[Math.ceil(drawIntervals.length * 0.99) - 1];
+    const slowest = drawIntervals.slice(-Math.ceil(drawIntervals.length * 0.01));
+    const low = 1000 * slowest.length / slowest.reduce((sum, interval) => sum + interval, 0);
+    console.log(`GLOBE DRAW CADENCE: ${cadence.drawTimes.length} draws, ${(1000 / average).toFixed(2)} FPS equivalent, p99 ${p99Interval.toFixed(2)} ms, 1% low ${low.toFixed(2)} FPS equivalent (submission timestamps)`);
+  }
 
   const initialDetection = await waitForFixture(context, state => state.detection?.kind === 'unknown', 'initial empty badge was not unknown');
   assert.equal(initialDetection.detection.count, null);
@@ -965,7 +1018,6 @@ try {
   const revealedState = await waitForFixture(context, state => state.gateCovered === 'false', 'gate did not reveal');
   assert.equal(revealedState.bodyInert, false);
   assert.equal(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.cursor-glow').style.transform"), '', 'revealing Instagram resets the glow');
-  assert.equal(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.cursor-glow').classList.contains('particle-running')"), false, 'globe rotation stops on reveal');
   assert.equal(revealedState.bodyVisibility, 'visible');
   assert.equal(revealedState.draft, 'saved locally');
   console.log('PASS reveal: page unfrozen and draft preserved');
@@ -1205,6 +1257,8 @@ try {
   console.log('PASS Firefox cookie-store metadata is exposed without cookies permission; independent context has its own bounded fallback');
 
   await command('browsingContext.activate', { context: primary });
+  await navigateTo(primary, '/direct/inbox/');
+  await waitForAuthorization(primary, state => state.path === '/direct/inbox/' && state.stored?.dmMode === 'BLOCKED', 'blocked inbox fixture did not load');
   await evaluate(primary, `(() => {
     const root = document.documentElement;
     const started = performance.now();
@@ -1221,9 +1275,23 @@ try {
   assert.notEqual((await readAuthorization(isolated)).stored.dmMode, 'DM_UNREAD', 'positive unread leaked into another cookie store');
   const reliableToRevealMs = Number(await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-reveal-ms')", value => value !== null, 'synthetic badge-to-reveal timing was not observed'));
   assert.ok(Number.isFinite(reliableToRevealMs) && reliableToRevealMs >= 0);
-  await evaluate(primary, "document.querySelector('#messages-badge').remove(); true");
-  const grace = await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_GRACE', 'last unread read did not start grace');
+  await evaluate(primary, "document.getElementById('draft').value = 'unsubmitted draft'; true");
+  await clickElement(primary, "document.querySelector('#smoke-conversation')");
+  const grace = await waitForAuthorization(primary, state => state.path === '/direct/t/smoke-thread/' && state.visible && state.stored?.dmMode === 'DM_GRACE', 'opening the last unread conversation did not start grace');
   assert.ok(grace.stored.dmDeadline > Date.now());
+  assert.equal(grace.draft, 'unsubmitted draft');
+  assert.equal(await evaluate(primary, "document.documentElement.getAttribute('data-smoke-read-click-trusted')"), 'true');
+  const sharedGrace = await waitForAuthorization(secondary, state => state.visible && state.stored?.dmMode === 'DM_GRACE', 'second tab did not receive last-read grace');
+  assert.equal(sharedGrace.stored.dmDeadline, grace.stored.dmDeadline);
+  for (const tab of [primary, secondary]) {
+    await command('browsingContext.activate', { context: tab });
+    await waitForValue(tab, "document.querySelector('[role=timer]')?.getAttribute('aria-label') ?? null",
+      value => typeof value === 'string' && value.startsWith('DM grace,'),
+      'shared grace countdown did not appear');
+  }
+  await command('browsingContext.activate', { context: primary });
+  await evaluate(primary, "document.title = '(2) Instagram'; true");
+  assert.equal((await readAuthorization(primary)).stored.dmDeadline, grace.stored.dmDeadline, 'title changes must not restart grace');
   console.log(`PASS reliable positive and last-unread grace; synthetic DOM mutation to observed reveal took ${reliableToRevealMs.toFixed(2)} ms (${reliableToRevealMs <= 20 ? 'within' : 'above'} 20 ms target, excluding BiDi polling)`);
 
   await evaluate(primary, "history.pushState({},'', '/explore/'); true");
@@ -1320,7 +1388,7 @@ try {
     'original viewport was not restored');
   console.log('PASS split viewports: blocked and 100-word challenge layouts, reachable controls, live pointer tracking, draft preservation and cancellation');
   if (process.env.ANTISCROLL_GLOBE_PREVIEW === '1') {
-    await waitForValue(primary, `${particleLayersExpression}.length`, value => value === 2, 'preview particle textures did not rasterize');
+    await waitForValue(primary, `Boolean(${particleCanvas}?.width > 1)`, Boolean, 'preview globe did not initialize');
     const screenshot = await command('browsingContext.captureScreenshot', { context: primary, origin: 'viewport' });
     const previewPath = path.join(tempRoot, 'antiscroll-globe-preview.png');
     await writeFile(previewPath, Buffer.from(screenshot.data, 'base64'));
@@ -1346,13 +1414,34 @@ try {
   assert.ok(desktopTape.caretDelta < 1 && desktopTape.caretHeight >= 3, 'underline caret should be centered');
   await captureViewport(primary, 'challenge-desktop');
   await setViewport(primary, null);
+  const challengeGeometry = () => evaluate(primary, `(() => {
+    const shadow = ${gateShadow};
+    const details = shadow.querySelector('.challenge-details');
+    const rect = node => { const { x, y, width, height } = node.getBoundingClientRect(); return [x, y, width, height]; };
+    const band = getComputedStyle(details, '::before');
+    return JSON.stringify({ warnings: rect(shadow.querySelector('.challenge-warnings')),
+      actions: rect(shadow.querySelector('.challenge-actions')),
+      prompt: rect(shadow.querySelector('.challenge-prompt')),
+      promptBackground: getComputedStyle(shadow.querySelector('.challenge-prompt')).backgroundColor,
+      bandWidth: parseFloat(band.width), bandPointer: band.pointerEvents,
+      blur: band.backdropFilter, mask: band.maskImage, viewport: innerWidth });
+  })()`).then(JSON.parse);
+  const beforeWarning = await challengeGeometry();
+  assert.equal(beforeWarning.promptBackground, 'rgba(0, 0, 0, 0)');
+  assert.ok(beforeWarning.bandWidth >= beforeWarning.viewport - 1);
+  assert.equal(beforeWarning.bandPointer, 'none');
+  if (beforeWarning.blur !== 'none') assert.match(beforeWarning.mask, /linear-gradient/);
   await typeText(primary, '\uE004'); // WebDriver Tab
-  await waitForValue(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning:not([hidden])'))`, Boolean,
+  await waitForValue(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning.warning-visible'))`, Boolean,
     'leaving the input should show the focus warning');
+  const afterWarning = await challengeGeometry();
+  for (const key of ['warnings', 'actions', 'prompt']) {
+    assert.deepEqual(afterWarning[key], beforeWarning[key], `${key} shifted when the focus warning appeared`);
+  }
   await clickElement(primary, challengeInput);
   await waitForValue(primary, `${gateShadow}.activeElement?.id === 'antiscroll-typing-input'`, Boolean,
     'clicking the tape should focus its native input');
-  assert.equal(await evaluate(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning:not([hidden])'))`), false,
+  assert.equal(await evaluate(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning.warning-visible'))`), false,
     'focus warning should clear when typing resumes');
   const pastePrevented = await evaluate(primary, `(() => { const field = document.querySelector('#antiscroll-gate').shadowRoot.getElementById('antiscroll-typing-input'); return !field.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true})); })()`);
   assert.equal(pastePrevented, true);
@@ -1391,6 +1480,13 @@ try {
   const fullDeadline = full.stored.fullDeadline;
   const secondaryFull = await waitForAuthorization(secondary, state => state.visible && Number.isSafeInteger(state.stored?.fullDeadline), 'full browsing was not shared with second tab');
   assert.equal(secondaryFull.stored.fullDeadline, fullDeadline);
+  for (const tab of [primary, secondary]) {
+    await command('browsingContext.activate', { context: tab });
+    await waitForValue(tab, "document.querySelector('[role=timer]')?.getAttribute('aria-label') ?? null",
+      value => typeof value === 'string' && value.startsWith('Browsing,'),
+      'shared full browsing countdown did not appear');
+  }
+  await command('browsingContext.activate', { context: primary });
   const isolatedDuringFull = await readAuthorization(isolated);
   assert.equal(isolatedDuringFull.stored.fullDeadline, null, 'full browsing deadline leaked into another cookie store');
   assert.equal(isolatedDuringFull.visible, false, 'another cookie store revealed Explore during default-store FULL');

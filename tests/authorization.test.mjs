@@ -394,6 +394,24 @@ test('a delayed older reliable report from another tab cannot revive unread acce
   assert.equal((await h.status()).mode, 'DM_GRACE');
 });
 
+test('last read after source evidence disappears starts one shared grace window', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  await h.hello('positive');
+  await h.hello('unknown', 1, { tabId: 2 });
+  await h.advance(100_010);
+  assert.equal((await h.hello('unknown', 2)).snapshot.mode, 'TEMP_DM');
+  await h.advance(100_020);
+  const grace = (await h.hello('zero', 2, { tabId: 2 })).snapshot;
+  assert.equal(grace.mode, 'DM_GRACE');
+  assert.equal(grace.deadline, 105_020);
+  assert.equal(grace.dmDurationMs, 5000);
+  await h.advance(100_030);
+  assert.deepEqual((await h.hello('zero', 3)).snapshot, grace);
+  await h.advance(105_020, { fireTimer: true });
+  assert.equal((await h.status({ tabId: 2 })).mode, 'BLOCKED');
+  assert.equal((await h.hello('zero', 4)).snapshot.mode, 'BLOCKED');
+});
+
 test('native-only positive evidence has one short lease and delayed expiry anchors shared fallback', async () => {
   const h = harness({ storage: { settings: { graceSeconds: 5 } } });
   await h.hello();

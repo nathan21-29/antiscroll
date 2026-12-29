@@ -15,6 +15,7 @@ test('gate assets run at document_start on top-level Instagram pages', async () 
   assert.deepEqual(content.js, [
     'content/glow.js',
     'content/gate.js',
+    'content/countdown.js',
     'content/detection.js',
     'shared/observation.js',
     'content/observation-session.js',

@@ -22,6 +22,7 @@
   let pathname = location.pathname;
   let current = unread.getCurrent();
   let reliableAt = null;
+  let countdown = null;
 
   async function send(type, fields = {}) {
     if (!current) return Promise.resolve(null);
@@ -36,6 +37,7 @@
   });
 
   function cover(message) {
+    countdown?.update(null);
     gate.cover(message);
   }
 
@@ -70,6 +72,10 @@
     const rootChanged = root !== document.documentElement;
     if (!rootChanged && pathname === location.pathname) return false;
     root = document.documentElement;
+    if (rootChanged) {
+      countdown?.destroy();
+      countdown = null;
+    }
     pathname = location.pathname;
     beginRevalidation();
     if (rootChanged) navigation.reset();
@@ -119,6 +125,11 @@
       challenge.setAvailable(false);
       gate.setRecovery(null);
       gate.reveal();
+      const durationMs = access.mode === "FULL" ? access.fullDurationMs : access.dmDurationMs;
+      if (root && timedModes.has(access.mode) && Number.isFinite(durationMs) && durationMs > 0) {
+        if (!countdown) countdown = AntiScrollCountdown.mount(root);
+        countdown.update({ mode: access.mode, deadline: access.deadline, durationMs });
+      } else countdown?.update(null);
     } else {
       cover("This page is outside your DM access.");
       challenge.setAvailable(true);

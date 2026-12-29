@@ -42,6 +42,7 @@ function harness(initialPath = thread) {
   const messageListeners = [];
   const requests = [];
   const routeActions = [];
+  const countdowns = [];
   const gate = { covered: true, message: '', available: false, recovery: null, reveals: 0, resets: 0 };
   const document = { ...eventTarget(), title: 'Instagram', hidden: false,
     get documentElement() { return root; }, querySelector: () => null };
@@ -62,6 +63,16 @@ function harness(initialPath = thread) {
       constructor(callback) { this.callback = callback; }
       observe() { mutations.add(this.callback); }
       disconnect() { mutations.delete(this.callback); }
+    },
+    AntiScrollCountdown: {
+      mount(parent) {
+        const display = { parent, updates: [], destroyed: false };
+        countdowns.push(display);
+        return {
+          update(value) { display.updates.push(value ? { ...value } : null); },
+          destroy() { display.destroyed = true; },
+        };
+      },
     },
     setTimeout(callback, delay) {
       const id = ++nextTimer;
@@ -118,7 +129,7 @@ function harness(initialPath = thread) {
   }
 
   return {
-    gate, requests, routeActions, document, window, message, latestHello, reply,
+    gate, requests, routeActions, countdowns, document, window, message, latestHello, reply,
     setBadge(kind, count = null, titleCount = null) {
       badge = kind === 'positive' ? count : null;
       badgeCallback({ kind, count, source: 'badge', observedAt: elapsed, titleCount });
@@ -249,9 +260,11 @@ test('a history-only notification revalidates observations and gates the new dis
   h.setPath('/explore/');
   h.message({ type: 'antiscroll:route-changed', documentId: 'content-doc' });
   const routeHello = h.latestHello();
-  assert.ok(routeHello.message.sequence > prior.message.sequence);
+  assert.notEqual(routeHello, prior);
+  assert.equal(routeHello.message.sequence, prior.message.sequence, 'continuous badge evidence keeps its original time');
   assert.equal(h.gate.covered, true);
   await h.reply(prior, access('FULL', 2, timeOrigin + 1000));
+  assert.equal(h.gate.covered, true, 'the old route handshake cannot reveal');
   await h.reply(routeHello, access('DM_UNREAD', 3));
   assert.equal(h.gate.covered, true);
   assert.equal(h.gate.available, true);
@@ -372,4 +385,66 @@ test('a recipient tab enforces the shared native-only lease without a background
   assert.equal(h.gate.covered, true, 'replaying the same lease cannot restart local access');
   h.message(access('DM_UNREAD', 2));
   assert.equal(h.gate.covered, false, 'DOM corroboration replaces the bounded lease');
+});
+
+function timedAccess(mode, revision, deadline, durationMs) {
+  const message = access(mode, revision, deadline);
+  message.snapshot[mode === 'FULL' ? 'fullDurationMs' : 'dmDurationMs'] = durationMs;
+  return message;
+}
+
+test('countdown follows shared grace resets and disappears when unread or locally expired', async () => {
+  const h = harness();
+  await h.reply(h.latestHello(), timedAccess('DM_GRACE', 1, timeOrigin + 10000, 10000));
+  assert.equal(h.gate.covered, false);
+  assert.equal(h.countdowns.length, 1);
+  const display = h.countdowns[0];
+  assert.deepEqual(display.updates.at(-1), { mode: 'DM_GRACE', deadline: timeOrigin + 10000, durationMs: 10000 });
+
+  h.setClock(4000);
+  h.message(timedAccess('DM_GRACE', 2, timeOrigin + 14000, 10000));
+  assert.equal(h.countdowns.length, 1, 'a reset reuses the view');
+  assert.deepEqual(display.updates.at(-1), { mode: 'DM_GRACE', deadline: timeOrigin + 14000, durationMs: 10000 });
+  h.message(access('DM_UNREAD', 3));
+  assert.equal(display.updates.at(-1), null);
+
+  h.message(timedAccess('DM_GRACE', 4, timeOrigin + 16000, 10000));
+  h.setClock(16001);
+  h.runTimers();
+  assert.equal(h.gate.covered, true);
+  assert.equal(display.updates.at(-1), null, 'local expiry removes the indicator before a background reply');
+});
+
+test('countdown is removed on route cover and restored only for an authorized full grant', async () => {
+  const h = harness();
+  await h.reply(h.latestHello(), timedAccess('TEMP_DM', 1, timeOrigin + 10000, 10000));
+  const display = h.countdowns[0];
+  assert.equal(display.updates.at(-1).mode, 'TEMP_DM');
+  h.setPath('/explore/');
+  h.message({ type: 'antiscroll:route-changed', documentId: 'content-doc' });
+  assert.equal(h.gate.covered, true);
+  assert.equal(display.updates.at(-1), null);
+  await h.reply(h.latestHello(), timedAccess('TEMP_DM', 2, timeOrigin + 10000, 10000));
+  assert.equal(display.updates.at(-1), null, 'DM-only authorization cannot display on Explore');
+
+  h.message(timedAccess('FULL', 3, timeOrigin + 5000, 5000));
+  assert.equal(h.gate.covered, false);
+  assert.deepEqual(display.updates.at(-1), { mode: 'FULL', deadline: timeOrigin + 5000, durationMs: 5000 });
+  h.setClock(5001);
+  h.runTimers();
+  assert.equal(h.gate.covered, true);
+  assert.equal(display.updates.at(-1), null);
+});
+
+test('root replacement destroys the previous countdown and waits for reauthorization', async () => {
+  const h = harness();
+  await h.reply(h.latestHello(), timedAccess('FULL', 1, timeOrigin + 10000, 10000));
+  const old = h.countdowns[0];
+  h.replaceRoot();
+  assert.equal(old.destroyed, true);
+  assert.equal(h.gate.covered, true);
+  assert.equal(h.countdowns.length, 1);
+  await h.reply(h.latestHello(), timedAccess('FULL', 2, timeOrigin + 10000, 10000));
+  assert.equal(h.countdowns.length, 2);
+  assert.deepEqual(h.countdowns[1].updates.at(-1), { mode: 'FULL', deadline: timeOrigin + 10000, durationMs: 10000 });
 });

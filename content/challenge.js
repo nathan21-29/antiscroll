@@ -13,7 +13,15 @@
     .antiscroll-challenge .challenge-primary {
       background: var(--accent); color: #000; border-color: transparent; font-weight: 600;
     }
-    .antiscroll-challenge .challenge-primary:hover { background: #f8e3dd; }
+    .antiscroll-challenge .challenge-primary:hover:not(:disabled) {
+      background: #f8e3dd; border-color: transparent;
+    }
+    .antiscroll-challenge .challenge-continue {
+      background: transparent; border-color: transparent; color: var(--muted);
+    }
+    .antiscroll-challenge .challenge-continue:hover:not(:disabled) {
+      background: #252120; border-color: transparent; color: var(--accent);
+    }
     .antiscroll-challenge button:disabled { cursor: default; opacity: .55; }
     .antiscroll-challenge .challenge-timer {
       color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 600;
@@ -26,11 +34,31 @@
       margin: .5rem 0; color: var(--muted); font-size: .85rem;
       font-variant-numeric: tabular-nums;
     }
+    .antiscroll-challenge .challenge-details {
+      position: relative; isolation: isolate;
+    }
+    .antiscroll-challenge .challenge-details::before {
+      content: ""; position: absolute; z-index: 0; pointer-events: none;
+      top: -1.5rem; bottom: -1.5rem; left: 50%; width: 100vw;
+      transform: translateX(-50%);
+      background: linear-gradient(to bottom, transparent, rgb(0 0 0 / 80%) 24%,
+        rgb(0 0 0 / 80%) 76%, transparent);
+    }
+    .antiscroll-challenge .challenge-details > * {
+      position: relative; z-index: 1;
+    }
+    @supports (backdrop-filter: blur(1px)) {
+      .antiscroll-challenge .challenge-details::before {
+        background: rgb(0 0 0 / 48%);
+        backdrop-filter: blur(14px);
+        mask-image: linear-gradient(to bottom, transparent, #000 24%, #000 76%, transparent);
+      }
+    }
     .antiscroll-challenge .challenge-prompt {
       --tape-size: clamp(1.65rem, 7vw, 5rem);
       position: relative; isolation: isolate; overflow: hidden; box-sizing: border-box;
-      width: 100%; height: 1.65em; margin-inline: auto; border-radius: .2em;
-      background: #000; color: #665957; font-family: 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
+      width: 100%; height: 1.65em; margin-inline: auto;
+      background: transparent; color: #a5948e; font-family: 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
       font-size: var(--tape-size); font-weight: 400; line-height: 1.3;
     }
     .antiscroll-challenge .challenge-track {
@@ -42,8 +70,8 @@
     .antiscroll-challenge .challenge-track > span { position: relative; }
     .antiscroll-challenge .challenge-current:not(.challenge-correct):not(.challenge-error) { color: #f0d3c9; }
     .antiscroll-challenge .challenge-correct { color: #fff; }
-    .antiscroll-challenge .challenge-error { color: #bd4141; }
-    .antiscroll-challenge .challenge-extra { color: #883434; }
+    .antiscroll-challenge .challenge-error { color: #ff9186; }
+    .antiscroll-challenge .challenge-extra { color: #ff9186; }
     .antiscroll-challenge .challenge-track > .challenge-extra-text { position: static; display: flex; }
     .antiscroll-challenge .challenge-caret {
       position: absolute; z-index: 1; left: 50%; bottom: .12em; width: .58em; height: .07em;
@@ -85,9 +113,13 @@
       from { background: #883434; color: #fff; }
     }
     .antiscroll-challenge .challenge-warning {
-      color: #f0d3c9; font-size: .85rem; margin: .35rem 0;
+      color: #f0d3c9; font-size: .85rem; line-height: 1.25; margin: 0;
+      visibility: hidden;
     }
-    .antiscroll-challenge .challenge-warnings { min-height: 1.25rem; }
+    .antiscroll-challenge .challenge-warning.warning-visible { visibility: visible; }
+    .antiscroll-challenge .challenge-warnings {
+      display: grid; gap: .1rem; margin: .25rem 0;
+    }
     .antiscroll-challenge .challenge-actions {
       display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .5rem;
     }
@@ -95,6 +127,10 @@
     .antiscroll-challenge .challenge-sr-only {
       position: absolute; clip-path: inset(50%); width: 1px; height: 1px;
       overflow: hidden; white-space: nowrap;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .antiscroll-challenge .challenge-track { transition: none; }
+      .antiscroll-challenge .challenge-key.challenge-pressed { animation: none; }
     }
     @media (max-width: 420px) {
       .antiscroll-challenge:not(.challenge-active) { margin: .5rem 0 0; }
@@ -115,6 +151,8 @@
       .antiscroll-challenge .challenge-stats { margin: .25rem 0; }
     }
     @media (max-height: 480px) and (min-width: 720px) {
+      .antiscroll-challenge .challenge-keyboard { gap: .06rem; margin: .15rem 0; }
+      .antiscroll-challenge .challenge-key { height: .85rem; font-size: .6rem; }
       .antiscroll-challenge .challenge-details {
         display: grid;
         grid-template-columns: auto minmax(0, 1fr) auto;
@@ -126,6 +164,7 @@
       .antiscroll-challenge .challenge-prompt,
       .antiscroll-challenge .challenge-keyboard,
       .antiscroll-challenge .challenge-warnings { grid-column: 1 / -1; }
+      .antiscroll-challenge .challenge-warnings { grid-template-columns: 1fr 1fr; }
       .antiscroll-challenge .challenge-feedback { grid-column: 1 / 3; }
       .antiscroll-challenge .challenge-actions {
         grid-column: 3;
@@ -163,7 +202,8 @@
 
     const container = element("div", "antiscroll-challenge");
     container.hidden = true;
-    const continueButton = button("Continue anyway", true);
+    const continueButton = button("Continue anyway");
+    continueButton.className = "challenge-continue";
     const details = element("div", "challenge-details");
     details.hidden = true;
     const timer = element("p", "challenge-timer");
@@ -212,7 +252,8 @@
     }
     const capsWarning = element("p", "challenge-warning", "Caps Lock is on.");
     const focusWarning = element("p", "challenge-warning", "Typing field is out of focus.");
-    capsWarning.hidden = focusWarning.hidden = true;
+    capsWarning.setAttribute("aria-hidden", "true");
+    focusWarning.setAttribute("aria-hidden", "true");
     const warnings = element("div", "challenge-warnings");
     warnings.append(capsWarning, focusWarning);
     const feedback = element("p", "challenge-feedback");
@@ -245,6 +286,11 @@
     let correctCount = 0;
     let firstMismatch = Infinity;
     let wordEnds = [];
+
+    function setWarning(warning, visible) {
+      warning.classList.toggle("warning-visible", visible);
+      warning.setAttribute("aria-hidden", String(!visible));
+    }
 
     function cancelRemotely(id) {
       try {
@@ -285,7 +331,8 @@
       track.style.transform = "translate3d(0, 0, 0)";
       accessiblePrompt.textContent = "";
       feedback.textContent = "";
-      capsWarning.hidden = focusWarning.hidden = true;
+      setWarning(capsWarning, false);
+      setWarning(focusWarning, false);
       startButton.disabled = true;
       details.hidden = true;
       container.classList.remove("challenge-active");
@@ -516,7 +563,7 @@
     });
     input.addEventListener("keydown", event => {
       if (!event.isTrusted) return;
-      capsWarning.hidden = !event.getModifierState?.("CapsLock");
+      setWarning(capsWarning, Boolean(event.getModifierState?.("CapsLock")));
       const previousKey = pressedKey;
       const previousAlternate = previousKey?.classList.contains("challenge-alternate");
       clearPressed();
@@ -532,11 +579,11 @@
     });
     input.addEventListener("keyup", event => {
       if (!event.isTrusted) return;
-      capsWarning.hidden = !event.getModifierState?.("CapsLock");
+      setWarning(capsWarning, Boolean(event.getModifierState?.("CapsLock")));
     });
-    input.addEventListener("focus", () => { focusWarning.hidden = true; });
+    input.addEventListener("focus", () => { setWarning(focusWarning, false); });
     input.addEventListener("blur", () => {
-      if (current) focusWarning.hidden = false;
+      if (current) setWarning(focusWarning, true);
       clearPressed();
     });
     input.addEventListener("compositionstart", event => {
