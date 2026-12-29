@@ -204,6 +204,9 @@ test('opening further cookie stores preserves both expired fallback and active f
   const restored = (await restarted.hello('unknown', 1, fullTab)).snapshot;
   assert.equal(restored.mode, 'FULL');
   assert.equal(restored.deadline, full.deadline);
+  assert.equal(await restarted.request('challenge-submit', { id: challenge.id, input: challenge.prompt }, fullTab), false);
+  await restarted.advance(full.deadline);
+  assert.equal((await restarted.status(fullTab)).mode, 'BLOCKED');
 });
 
 test('private and missing-metadata contexts are isolated and never persisted', async () => {
@@ -353,21 +356,6 @@ test('cancel, tab change and document replacement invalidate pending challenges'
   assert.equal(await h.request('challenge-submit', { id: replaced.id, input: replaced.prompt }, replacement), false);
 });
 
-test('background restart preserves existing full access deadline and pending challenge is local only', async () => {
-  const storage = { settings: { waitSeconds: 1, browseSeconds: 5 } };
-  const first = harness({ storage });
-  await first.hello('zero');
-  const challenge = await first.request('challenge-start');
-  await first.advance(101_000);
-  assert.equal(await first.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), true);
-  assert.equal((await first.status()).deadline, 106_000);
-  const second = harness({ storage, start: 104_000 });
-  assert.equal((await second.hello()).snapshot.deadline, 106_000);
-  assert.equal(await second.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), false);
-  await second.advance(107_000);
-  assert.equal((await second.status()).mode, 'BLOCKED');
-});
-
 test('a restored positive must persist its checking deadline so another background restart cannot renew it', async () => {
   const storage = { settings: { graceSeconds: 5 } };
   const first = harness({ storage });
@@ -381,17 +369,6 @@ test('a restored positive must persist its checking deadline so another backgrou
   assert.equal((await third.hello()).snapshot.mode, 'CHECKING');
   await third.advance(104_000, { fireAlarm: true });
   assert.equal((await third.status()).deadline, 109_000);
-});
-
-test('a delayed older reliable report from another tab cannot revive unread access after a newer zero', async () => {
-  const h = harness();
-  await h.hello('positive');
-  await h.advance(100_010);
-  await h.hello('zero', 2);
-  await h.advance(100_020);
-  const delayed = await h.request('hello', { kind: 'positive', source: 'badge', reliableAt: 100_005 }, { tabId: 2 });
-  assert.equal(delayed.snapshot.mode, 'DM_GRACE');
-  assert.equal((await h.status()).mode, 'DM_GRACE');
 });
 
 test('last read after source evidence disappears starts one shared grace window', async () => {
@@ -503,17 +480,23 @@ test('a later per-document startup lease cannot extend an earlier shared boundar
   assert.equal(second.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), 106_200);
 });
 
-test('a background restart retains reliable ordering but ignores timing metadata after wall-clock rollback', async () => {
+test('reliable ordering rejects older reports before and after restart, with rollback recovery', async () => {
   const storage = { settings: { graceSeconds: 5 } };
   const first = harness({ storage });
   await first.hello('positive');
   await first.advance(100_010);
   await first.hello('zero', 2);
   assert.equal(storage.authorizationContexts['regular:firefox-default'].reliableObservationAt, 100_010);
-  const second = harness({ storage, start: 100_020 });
-  const delayed = await second.request('hello', {
+  await first.advance(100_020);
+  const delayedReport = {
     kind: 'positive', source: 'badge', count: 1, reliableAt: 100_005,
-  }, { tabId: 2 });
+  };
+  const secondTab = { tabId: 2 };
+  assert.equal((await first.request('hello', delayedReport, secondTab)).snapshot.mode, 'DM_GRACE');
+  assert.equal((await first.status()).mode, 'DM_GRACE');
+
+  const second = harness({ storage, start: 100_030 });
+  const delayed = await second.request('hello', delayedReport, secondTab);
   assert.equal(delayed.snapshot.mode, 'DM_GRACE');
   assert.equal(delayed.snapshot.deadline, 105_010);
 

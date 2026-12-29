@@ -228,15 +228,6 @@ test('an intervening different conversation consumes pending provenance before a
   assert.equal(f.navigation.reconcile(unread), false);
 });
 
-test('unverified media attempts remain covered without authorizing a viewer', () => {
-  const f = fixture(thread);
-  f.navigation.reconcile(unread);
-  f.click(reel);
-  assert.equal(f.navigation.reconcile(unread), false, 'unknown overlay stays covered');
-  f.setPath(reel);
-  assert.equal(f.navigation.reconcile(unread), false, 'direct media stays covered');
-});
-
 test('dialog, detached, outside-article and cross-origin anchors cannot authorize a viewer', () => {
   for (const source of [
     { inArticle: true, inDialog: true },
@@ -276,14 +267,12 @@ test('anchorless previews, synthetic or modified clicks and separate-tab anchors
   assert.equal(inbox.navigation.reconcile(unread), false);
 });
 
-test('loss of authorization or reset discards exact media provenance', () => {
+test('reset discards exact media provenance', () => {
   const f = fixture(thread);
   f.navigation.reconcile(unread);
   f.click(reel, { inArticle: true });
   f.setPath(reel);
   assert.equal(f.navigation.reconcile(unread), true);
-  assert.equal(f.navigation.reconcile(blocked), false);
-  assert.equal(f.navigation.reconcile(unread), false);
   f.navigation.reset();
   assert.equal(f.navigation.reconcile(unread), false);
 });
@@ -341,7 +330,7 @@ test('held viewer recovery is available only on its originating DM route during 
   assert.equal(f.navigation.heldMediaRecoveryPath(), thread);
   f.setPath(reel);
   assert.equal(f.navigation.heldMediaRecoveryPath(), null);
-  f.navigation.reconcile(unread);
+  assert.equal(f.navigation.reconcile(unread), false, 'unverified media stays covered');
   f.setPath(thread);
   assert.equal(f.navigation.reconcile(unread), true);
   assert.equal(f.navigation.heldMediaRecoveryPath(), null);

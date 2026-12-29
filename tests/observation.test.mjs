@@ -6,18 +6,17 @@ const { createObservationSession } = globalThis.AntiScrollObservation;
 const badge = (kind, count = null) => ({ kind, count, source: 'badge', observedAt: 10, titleCount: null });
 const graphql = (kind, count = null) => ({ kind, count, source: 'graphql', sampledCount: 15, coverage: 'partial' });
 
-test('initial empty badge and inconclusive native result stay unknown', () => {
+test('a native positive replaces initial unknown and survives later inconclusive evidence', () => {
   const session = createObservationSession('document-a', 100);
-  assert.equal(session.badge(badge('unknown')).kind, 'unknown');
-  assert.equal(session.graphql(graphql('unknown'), 120, 15).kind, 'unknown');
-});
-
-test('native positive arrives before hydration and partial zero cannot erase it', () => {
-  const session = createObservationSession('document-a', 100);
+  const empty = session.badge(badge('unknown'));
+  assert.equal(empty.kind, 'unknown');
+  const inconclusive = session.graphql(graphql('unknown'), 110, 5);
+  assert.equal(inconclusive.kind, 'unknown');
   const first = session.graphql(graphql('positive', 1), 120, 10);
   assert.equal(first.kind, 'positive');
   assert.equal(first.documentId, 'document-a');
-  assert.equal(first.sequence, 1);
+  assert.equal(first.sequence, inconclusive.sequence + 1);
+  assert.equal(empty.sequence, 1);
   assert.equal(session.badge(badge('unknown')), null);
   assert.equal(session.graphql(graphql('unknown'), 130, 20), null);
   assert.equal(session.getCurrent(), first);

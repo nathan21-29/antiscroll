@@ -65,7 +65,7 @@ test('new unread suspends grace with a later zero establishing a new deadline', 
   assert.equal(secondGrace.dmDeadline, now + 380_001);
 });
 
-test('unknown has one bounded shared fallback anchored to checking completion', () => {
+test('unknown fallback is bounded and resolves only with reliable evidence', () => {
   const settings = { graceSeconds: 5 };
   const initial = create(now);
   const temporary = tick(initial, checkingDeadline, settings);
@@ -73,6 +73,15 @@ test('unknown has one bounded shared fallback anchored to checking completion', 
   assert.equal(nextDeadline(temporary), checkingDeadline + 5000);
   assert.equal(observe(temporary, 'unknown', checkingDeadline + 1000, settings), temporary);
   assert.equal(activity(temporary, checkingDeadline + 1999, settings), temporary);
+
+  const zero = observe(temporary, 'zero', checkingDeadline + 1, settings);
+  assert.equal(zero.dmMode, 'BLOCKED');
+  const positive = observe(temporary, 'positive', checkingDeadline + 1, settings);
+  assert.equal(positive.dmMode, 'DM_UNREAD');
+  const grace = observe(positive, 'zero', checkingDeadline + 2, settings);
+  assert.equal(grace.dmMode, 'DM_GRACE');
+  assert.equal(grace.dmDeadline, checkingDeadline + 2 + 5000);
+
   const expiry = temporary.dmDeadline;
   assert.equal(snapshot(temporary, expiry).mode, 'BLOCKED');
   const expired = tick(temporary, expiry, settings);
@@ -83,17 +92,6 @@ test('unknown has one bounded shared fallback anchored to checking completion', 
   assert.equal(snapshot(restored, expiry + 6000).mode, 'BLOCKED');
   assert.equal(observe(restored, 'unknown', expiry + 6001, settings), restored);
   assert.equal(tick(initial, expiry + 1, settings).dmMode, 'BLOCKED');
-});
-
-test('temporary fallback distinguishes a reliable positive and confirmed zero', () => {
-  const temporary = tick(create(now), checkingDeadline);
-  const zero = observe(temporary, 'zero', checkingDeadline + 1);
-  assert.equal(zero.dmMode, 'BLOCKED');
-  const positive = observe(temporary, 'positive', checkingDeadline + 1);
-  assert.equal(positive.dmMode, 'DM_UNREAD');
-  const grace = observe(positive, 'zero', checkingDeadline + 2);
-  assert.equal(grace.dmMode, 'DM_GRACE');
-  assert.equal(grace.dmDeadline, checkingDeadline + 2 + 180_000);
 });
 
 test('loss of reliable unread evidence is bounded and unknown during grace preserves its deadline', () => {
@@ -125,8 +123,6 @@ test('a verified read after transient unknown starts grace once, within the fall
   assert.equal(observe(grace, 'zero', now + 5, settings), grace);
   const expired = tick(unknown, unknown.dmDeadline, settings);
   assert.equal(observe(expired, 'zero', unknown.dmDeadline + 1, settings).dmMode, 'BLOCKED');
-  const initialFallback = tick(create(now), checkingDeadline, settings);
-  assert.equal(observe(initialFallback, 'zero', checkingDeadline + 1, settings).dmMode, 'BLOCKED');
 });
 
 test('timed grant durations survive settings changes and restart', () => {

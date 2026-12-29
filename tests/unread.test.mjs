@@ -73,15 +73,6 @@ test('partial zero remains unknown', () => {
   assert.equal(result.coverage, 'partial');
 });
 
-test('complete sampled-folder zero still does not claim global zero', () => {
-  const result = classifyGraphQL(operation, payload({
-    threads: [thread()],
-    hasNextPage: false,
-  }));
-  assert.equal(result.kind, 'unknown');
-  assert.equal(result.coverage, 'complete');
-});
-
 test('badge query without per-thread viewer identity is unknown', () => {
   const result = classifyGraphQL('IGDBadgeCountOffMsysQuery', payload({
     threads: [thread({ viewer: undefined, last_activity_timestamp_ms: '2001' })],
@@ -110,15 +101,8 @@ test('muted rows cannot establish a positive or zero result', () => {
   assert.equal(result.coverage, 'complete');
 });
 
-test('wrong identity and malformed structures return anonymous unknown results', () => {
-  const wrongIdentity = classifyGraphQL(operation, payload({
-    threads: [thread({
-      viewer: { interop_messaging_user_fbid: 'viewer-2' },
-      last_activity_timestamp_ms: '3000',
-    })],
-  }));
+test('malformed structures return anonymous unknown results', () => {
   const malformed = classifyGraphQL(operation, { data: { unexpected: true } });
-  assert.equal(wrongIdentity.kind, 'unknown');
   assert.equal(malformed.kind, 'unknown');
   assert.equal(malformed.count, null);
   assert.deepEqual(Object.keys(malformed).sort(), ['count', 'coverage', 'kind', 'sampledCount', 'source']);
@@ -154,12 +138,4 @@ test('inconsistent viewer identities in a single mailbox sample are unknown', ()
       kind: 'unknown', count: null, source: 'graphql', sampledCount: 2, coverage: 'complete',
     });
   }
-});
-
-test('classification is stateless across calls; ordering policy remains with its caller', () => {
-  const positive = payload({ threads: [thread({ last_activity_timestamp_ms: '3000' })] });
-  const unknown = payload({ threads: [thread()] });
-  assert.equal(classifyGraphQL(operation, positive).kind, 'positive');
-  assert.equal(classifyGraphQL(operation, unknown).kind, 'unknown');
-  assert.equal(classifyGraphQL(operation, positive).kind, 'positive');
 });

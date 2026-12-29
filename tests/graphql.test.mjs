@@ -69,10 +69,6 @@ function request(overrides = {}) {
   };
 }
 
-function bytes(...chunks) {
-  return chunks.flatMap(chunk => [...new Uint8Array(chunk)]);
-}
-
 function runResponse(filter, chunks, eventName = 'onstop') {
   for (const chunk of chunks) filter.ondata({ data: chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) });
   filter[eventName]?.();
@@ -149,7 +145,7 @@ test('forwards original bytes exactly across split UTF-8 chunks and publishes on
   }));
   const split = encoded.findIndex(byte => byte === 0xc3) + 1;
   runResponse(filter, [encoded.slice(0, split), encoded.slice(split)]);
-  assert.deepEqual(bytes(...filter.written), [...encoded]);
+  assert.deepEqual(Buffer.concat(filter.written), Buffer.from(encoded));
   assert.equal(filter.disconnectCount, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(published[0])), {
     tabId: 7,
@@ -161,18 +157,17 @@ test('forwards original bytes exactly across split UTF-8 chunks and publishes on
   assert.equal(JSON.stringify(published).includes('café'), false);
 });
 
-test('malformed and oversized response streams are passed through and summarized as unknown', () => {
+test('malformed response streams are passed through and summarized as unknown', () => {
   for (const chunks of [
     [encoder.encode('{"bad":')],
     [Uint8Array.from([0xc3, 0x28])],
-    [new Uint8Array(512 * 1024), Uint8Array.from([7])],
   ]) {
     const published = [];
     const h = fixture({ onResult: value => published.push(value) });
     h.fire(request());
     const filter = h.filters.get('request-1');
     runResponse(filter, chunks);
-    assert.deepEqual(bytes(...filter.written), chunks.flatMap(chunk => [...chunk]));
+    assert.deepEqual(Buffer.concat(filter.written), Buffer.concat(chunks));
     assert.equal(published.length, 1);
     assert.equal(published[0].result.kind, 'unknown');
   }
@@ -185,12 +180,14 @@ test('an oversized response stays connected and passes every later byte through 
   const filter = h.filters.get('request-1');
   const first = new Uint8Array(512 * 1024);
   const trailing = encoder.encode('sensitive trailing response bytes');
+  const last = Uint8Array.from([7, 8, 9]);
   filter.ondata({ data: first.buffer });
-  assert.equal(filter.disconnectCount, 0, 'exceeding the budget does not disconnect the native stream');
-  filter.ondata({ data: trailing.buffer });
   assert.equal(filter.disconnectCount, 0);
+  filter.ondata({ data: trailing.buffer });
+  assert.equal(filter.disconnectCount, 0, 'exceeding the budget does not disconnect the native stream');
+  filter.ondata({ data: last.buffer });
   filter.onstop();
-  assert.deepEqual(bytes(...filter.written), [...first, ...trailing]);
+  assert.deepEqual(Buffer.concat(filter.written), Buffer.concat([first, trailing, last]));
   assert.equal(filter.disconnectCount, 1);
   assert.equal(published.length, 1);
   assert.equal(published[0].result.kind, 'unknown');
