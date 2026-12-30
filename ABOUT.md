@@ -1,0 +1,91 @@
+# AntiScroll
+
+A lightweight Firefox extension for Zen Browser that keeps Instagram useful for talking to friends while interrupting habitual scrolling.
+
+## Intended behavior
+
+| Situation | Access |
+| --- | --- |
+| Unread DMs | Instagram inbox, active conversations and media shared within them |
+| No unread DMs after initial check | Blocking screen |
+| Last unread DM read | DM-only grace period, reset by new messages sent or received while there are no unread DMs |
+| Unread status unavailable | Temporary DM-only access for the configured grace duration while detection retries |
+| Deliberate override completed | Full Instagram for a limited browsing window |
+| Access expires | Blocking screen in the current tab |
+
+Instagram's home feed, Explore, and general Reels browsing require the deliberate override. Posts and Reels opened from a DM are accessible during DM-only sessions. Advancing to unrelated media returns the user to the conversation.
+
+## Friction settings
+
+| Setting | Default | Configurable |
+| --- | --- | --- |
+| DM grace period | 3 minutes | Yes |
+| Override wait | 30 seconds | Yes |
+| Typing challenge | 15 words (proposed) | 10, 15, 25, 50, 100 words |
+| Override browsing window | 5 minutes | Yes |
+
+The blocked screen offers an immediate way to leave and a **Continue anyway** action. Clicking Continue anyway starts the wait and a Monkeytype-inspired typing challenge. Both the timer and correctly typing the randomly selected words must be completed before the user can explicitly start the browsing window. The typing field locks as soon as all words are correct, so the completed result is preserved during any remaining wait. The challenge runs entirely locally using a bundled word list and simple text comparison. No AI or external service is needed.
+
+## Performance
+
+Hide Instagram content before its first visible render to prevent any flash of the feed. Detect unread DM state within 20 ms of reliable data becoming available to the extension. Live testing in Zen identified native GraphQL responses as the recommended startup detector and the numeric Messages navigation badge as the live detector. The native badge query arrived 5–127 ms ahead of the positive DOM badge in three tests. The badge led the tab title by 9 ms on message arrival and 3 ms on read.
+
+Initial empty badges and plain titles are unreliable: unread pages briefly look identical to genuinely empty inboxes. GraphQL read-receipt comparison correctly identified zero and one unread in the sampled threads, but returned only 15 threads with further pages available. A reliable global initial-zero marker remains unverified. Use an event-driven, three-state detector (positive, confirmed zero, unknown); grant bounded temporary DM-only access for inconclusive results. Keep the home feed covered throughout detection, and never infer zero from an arbitrary delay.
+
+See [AGENTS.md](AGENTS.md#live-unread-signal-test) for measurements and the exact observed response fields.
+
+## Development
+
+For local use, follow [INSTALL.md](INSTALL.md). The remaining authenticated acceptance controls are collected in [LIVE_TESTING.md](LIVE_TESTING.md) for a later session.
+
+AntiScroll is an installable Firefox Manifest V2 extension. Its top-level content script and user-origin stylesheet run at `document_start` to cover Instagram before the feed renders. Permissions are limited to Instagram host access, passive response observation, local storage, alarms and browser navigation events. The stable Gecko ID is `antiscroll@local`.
+
+The development implementation includes shared DM authorization and deadlines within each Firefox cookie store, guarded inbox and conversation routes, the timed typing challenge and a local settings page. Separate browser containers have independent authorization, and private-window authorization stays in memory. Switching Instagram accounts within the same cookie store has no verified detection marker yet. Unresolved initial unread status enters a single grace-length temporary DM session after three seconds of checking. Unknown status cannot renew that session after it expires. Shared media can open from exact links or from native conversation preview buttons that promptly open an individual media route and a new media viewer. The latter uses the observed Instagram click, route and modal sequence to lock access to that item and still needs authenticated verification. Viewers with no identifiable media route remain gated. The initial global zero marker and confirmed outgoing/incoming activity within zero-unread conversations still require live validation.
+
+When upgrading from the earlier shared-authorization development build, previous grants are revoked because they lack a cookie-store identity. Your friction settings are preserved.
+
+### Load a temporary add-on in Zen
+
+1. Open `about:debugging#/runtime/this-firefox` in Zen.
+2. Choose **Load Temporary Add-on...** and select this repository's `manifest.json`.
+3. After changing extension files, use **Reload** for AntiScroll on the same page. Reload the Instagram tab as well to run updated document-start scripts.
+
+Temporary add-ons are for local development and are removed when the browser restarts. Load the temporary add-on, then open or reload a logged-in Instagram tab on either supported origin. The AntiScroll pause screen should appear before Instagram content. **Leave Instagram** navigates to a blank page. **Continue anyway** opens a local typing and waiting challenge when browsing is gated. Reload the add-on after extension edits, then reload Instagram to run updated document-start files.
+
+The pause screen uses a black and peach palette and a smoothed cursor-following particle globe. Two to four muted dusty-pink, rosewood and mauve lava-lamp bodies and their smaller companion drops have randomized sizes, starting positions and drifting paths on each page load. A shared SVG filter joins nearby drops into fluid silhouettes, with a final Gaussian blur that softens the liquid behind the globe and controls. The shapes animate through CSS transforms and stop when Instagram is revealed. The gate distinguishes unread checking, unread messages found while access is opening, and the paused state. The rotating shell has an evenly populated base, denser winding filaments, a sparse outer particle cloud and gently varying rotational speed. Its soft-edged WebGL dots use subpixel coverage to reduce shimmer. Slow cursor movement gently displaces nearby points; faster flicks produce stronger displacement and a damped return. Globe drawing is capped at 90 FPS and uses even display intervals where possible (90 FPS on 90 Hz, 60 FPS on 120 Hz, 72 FPS on 144 Hz). If refresh cadence is unstable for two measurement windows, the draw ceiling falls to 60 FPS with real-time spacing and recovers after three stable windows. Cursor motion follows each browser refresh callback. Sustained missed callbacks lower the globe's render resolution first, then its draw ceiling to 60 FPS if necessary. The antialiased 2D fallback has a 30 FPS ceiling. The typing challenge uses a center-anchored single-line tape, an underline caret, locally bundled Montserrat, live accuracy and word progress, and a reactive QWERTY keyboard. The layout adapts to narrow and short split panes. Complete the words and wait for the countdown before selecting **Start browsing**.
+
+During grace, temporary DM access and full browsing, a small pie and digital timer show the remaining shared access window. The timer follows the original deadline across tabs and disappears when access ends. The typing tape's smooth scrolling, globe rotation, cursor easing, particle displacement and lava-lamp drift stay active even when the browser requests reduced motion.
+
+### Build an unsigned local beta archive
+
+From PowerShell in the repository, run `node scripts/package.mjs`. It verifies the manifest version and every local manifest/options-page reference, then creates `dist/AntiScroll-v<VERSION>-beta.zip`. The archive is allowlisted to production extension files; tests, temporary browser profiles, diagnostic probes, and repository documentation are not included. Run `node scripts/package.mjs --check` to perform the same checks without creating an archive. You can choose another archive location with `node scripts/package.mjs --out C:\path\to\AntiScroll-beta.zip`.
+
+To try the archive locally, extract it to a folder, open `about:debugging#/runtime/this-firefox` in Zen, choose **Load Temporary Add-on...**, and select the extracted `manifest.json`. Temporary installation is unsigned and lasts only until Zen restarts. This workflow does not sign or submit the add-on.
+
+This is a development beta. Initial global zero-unread readiness is not verified, so unknown status uses a bounded temporary DM-only fallback. Shared-media provenance and message activity resets still need live validation; see the limitations above and the acceptance checklist in [AGENTS.md](AGENTS.md). The synthetic Zen smoke test does not establish authenticated Instagram behavior.
+
+Click **AntiScroll settings** in Zen's extensions menu or pinned toolbar to open settings in a tab. You can also open **Preferences** or **Options** for AntiScroll in `about:addons`. Configure the three durations (whole seconds from 1 to 3,600) and typing length. Settings apply to new access windows and challenges. Optional anonymous diagnostics are off by default and report detector/state timings in the extension console. Settings and authorization metadata stay local; AntiScroll does not transmit collected data. The manifest declares Firefox's `none` data-collection category.
+
+Run the repository checks from the project directory with Node.js installed:
+
+```powershell
+node --test tests/*.test.mjs
+```
+
+The Node tests verify manifest registration, synthetic unread parsing, byte-preserving response observation, evidence ordering, authorization and deadline transitions, route classification and challenge validation. To run the separate Zen smoke test (Node 22 or newer and Zen installed), use:
+
+```powershell
+node tests/zen-smoke.mjs
+```
+
+The smoke test launches headless Zen with a temporary profile, installs the actual manifest, and exercises the gate on a local slow-stream fixture. It leaves the normal browser profile untouched. Follow [AGENTS.md](AGENTS.md) and [ROADMAP.md](ROADMAP.md) for verification results, the full acceptance checks and known unread-detection limitations.
+
+Read [AGENTS.md](AGENTS.md) for engineering constraints and measured evidence, and [ROADMAP.md](ROADMAP.md) for the detailed implementation sequence, technical hints, acceptance criteria and test matrix.
+
+### References
+
+- [Project planning brief](https://chatgpt.com/space/page_eabde5ed433c8191bc1971ed921359b5)
+- [Zen extension support](https://docs.zen-browser.app/user-manual/extensions)
+- [Lighter Feed for Instagram](https://addons.mozilla.org/en-US/firefox/addon/lighter-feed-for-instagram/) demonstrates access to shared reels while restricting subsequent scrolling.
+- [one sec desktop interventions](https://tutorials.one-sec.app/en/articles/3310978) are inspiration for intentional access friction.
+

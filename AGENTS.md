@@ -2,7 +2,7 @@
 
 ## Goal and scope
 
-Build an original, lightweight Firefox WebExtension for Zen Browser. Use the product behavior and adjustable defaults in [README.md](README.md) as the functional contract. Preserve Instagram's native DM experience. Prioritize responsiveness, privacy, and straightforward, maintainable code.
+Build an original, lightweight Firefox WebExtension for Zen Browser. Use the product behavior and adjustable defaults in [ABOUT.md](ABOUT.md) as the functional contract. Preserve Instagram's native DM experience. Prioritize responsiveness, privacy, and straightforward, maintainable code.
 
 This repository starts with documentation only. Follow [ROADMAP.md](ROADMAP.md) for phased implementation, proposed architecture, acceptance checks and detailed technical hints. Select the simplest compatible implementation, preferably plain JavaScript, CSS and HTML with minimal dependencies. Avoid AI, external processing, unnecessary background work, or broad browser permissions. Keep all state and challenge validation local.
 
@@ -12,7 +12,7 @@ Treat [ROADMAP.md](ROADMAP.md) as the persistent implementation tracker and hand
 
 Record completed work and its verification status, current progress, decisions and rationale, outstanding problems or unverified assumptions, and the exact next actionable task. Keep the original product requirements, research findings and acceptance criteria intact; revise implementation guidance when new evidence warrants it. Never mark a milestone complete without verification.
 
-At the start of each session, read the README, AGENTS.md and ROADMAP.md, then inspect the actual repository state and resume from the recorded next task. Before ending a session, ensure the roadmap reflects the current repository and provides enough context for a fresh agent to continue without the previous conversation. Do not defer roadmap updates until the entire task is finished.
+At the start of each session, read README.md, ABOUT.md, AGENTS.md and ROADMAP.md, then inspect the actual repository state and resume from the recorded next task. Before ending a session, ensure the roadmap reflects the current repository and provides enough context for a fresh agent to continue without the previous conversation. Do not defer roadmap updates until the entire task is finished.
 
 ## Implementation approach
 

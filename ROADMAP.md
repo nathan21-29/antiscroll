@@ -1,8 +1,12 @@
 # AntiScroll implementation roadmap
 
-README.md defines product behavior. AGENTS.md contains engineering constraints and live signal evidence. Read the current work below first. Completed checkpoints and original technical specifications are in the archive at the end.
+ABOUT.md defines product behavior. README.md introduces the project and links to installation and development guidance. AGENTS.md contains engineering constraints and live signal evidence. Read the current work below first. Completed checkpoints and original technical specifications are in the archive at the end.
 
 ## Current status
+
+### Project documentation (December 30, 2026)
+
+Moved the detailed README into ABOUT.md and created a concise project-facing README with the existing extension logo, feature overview, temporary installation, settings, privacy, development commands and beta status. Updated the engineering guide and roadmap to point to ABOUT.md for the functional contract. Next: resume the P0.3 authenticated acceptance and physical-display cadence checks described below.
 
 ### Unit-test cull — implemented and verified
 
