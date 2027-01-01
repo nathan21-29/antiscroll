@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../content/glow.js", import.meta.url), "utf8");
 
-function harness({ webgl = true, shaderFailure = false, captureAllPoints = false } = {}) {
+function harness({ webgl = true, shaderFailure = false, captureAllPoints = false, reducedMotion = false } = {}) {
   const modal = new EventTarget();
   modal.open = true;
   const document = new EventTarget();
@@ -13,7 +13,7 @@ function harness({ webgl = true, shaderFailure = false, captureAllPoints = false
   const window = new EventTarget();
   Object.assign(window, { innerWidth: 1000, innerHeight: 600, devicePixelRatio: 2 });
   const preference = new EventTarget();
-  preference.matches = false;
+  preference.matches = reducedMotion;
   window.matchMedia = () => preference;
   const frames = new Map(), idles = new Map(), writes = [], canvases = [], draws = [], drawTimes = [], uploads = [], shaders = [];
   const interactions = [];
@@ -69,7 +69,13 @@ function harness({ webgl = true, shaderFailure = false, captureAllPoints = false
     const context = {
       clearRect() { points.length = 0; drawTimes.push(time); },
       beginPath() {},
-      rect(x, y, w, h) { if (captureAllPoints || points.length < 50) points.push([x, y, w, h]); },
+      moveTo() {},
+      rect(x, y, w, h) {
+        if (captureAllPoints || points.length < 50) points.push([x + w / 2, y + h / 2, w, h]);
+      },
+      arc(x, y, radius) {
+        if (captureAllPoints || points.length < 50) points.push([x, y, radius * 2, radius * 2]);
+      },
       fill() {},
     };
     canvas.getContext = type => type === "webgl" ? (webgl ? gl : null) : context;
@@ -162,7 +168,50 @@ test("one frame scheduler serves cursor and projected WebGL rotation", () => {
   assert.ok(h.draws[1][0] > h.draws[0][0], "rotation changes independently of pointer");
   assert.match(h.shaders[0], /1\.0 - p\.z \* 0\.12/);
   assert.match(h.shaders[0], /smoothstep/);
-  assert.match(h.shaders[1], /gl_PointCoord/);
+  assert.match(h.shaders[1], /gl_FragCoord\.xy - pointCenter/);
+  assert.match(h.shaders[0], /gl_PointSize = pointRadius \* 2\.0 \+ 2\.0/);
+});
+
+test("idle rotation varies gently in speed without stopping or reversing", () => {
+  const h = harness();
+  h.activate(); h.idle();
+  for (let i = 0; i <= 200; i++) h.step(100);
+  let distance = 0;
+  const speeds = h.draws.slice(1).map(([yaw], i) => {
+    const angle = yaw - h.draws[i][0];
+    const step = Math.atan2(Math.sin(angle), Math.cos(angle));
+    distance += step;
+    return step / (h.drawTimes[i + 1] - h.drawTimes[i]);
+  });
+  assert.ok(speeds.every(speed => speed >= 0.00015 && speed <= 0.00021));
+  assert.ok(Math.max(...speeds) - Math.min(...speeds) > 0.00004, "rotation should ease through a range of speeds");
+  const average = distance / (h.drawTimes.at(-1) - h.drawTimes[0]);
+  assert.ok(Math.abs(average - 0.00018) < 0.000004, "the average speed should stay consistent");
+});
+
+test("the shell has a minimum angular coverage, dense filaments and a sparse outer cloud", () => {
+  const h = harness();
+  h.activate(); h.idle();
+  const points = h.uploads[0];
+  const cells = new Uint16Array(12 * 24);
+  let haloCount = 0;
+  for (let i = 0; i < points.length; i += 5) {
+    const [x, y, z, brightness, size] = points.subarray(i, i + 5);
+    const radius = Math.hypot(x, y, z);
+    assert.ok(Number.isFinite(radius) && radius <= 1.181);
+    if (radius > 1.06) {
+      haloCount++;
+      assert.ok(brightness >= 0.119 && brightness <= 0.361);
+      continue;
+    }
+    assert.ok(brightness >= 0.239 && size >= 1.229, 'base dots remain visible and are larger');
+    const latitude = Math.min(11, Math.floor((y / radius + 1) * 6));
+    const longitude = Math.floor((Math.atan2(z, x) + Math.PI) * 24 / (2 * Math.PI)) % 24;
+    cells[latitude * 24 + longitude]++;
+  }
+  assert.equal(haloCount, 800);
+  assert.ok(Math.min(...cells) >= 12, 'equal-area shell cells have a baseline population');
+  assert.ok(Math.max(...cells) >= Math.min(...cells) * 2, 'filaments retain distinctly denser regions');
 });
 
 test("WebGL draws on an even display divisor up to 90 FPS, with independent pointer frames", () => {
@@ -275,7 +324,7 @@ test("shell generation is deterministic with varied radii, brightness and depth"
     minR = Math.min(minR, radius); maxR = Math.max(maxR, radius);
     minZ = Math.min(minZ, p[i + 2]); maxZ = Math.max(maxZ, p[i + 2]);
   }
-  assert.ok(minR > 0.63 && maxR < 1.13 && maxR - minR > 0.3);
+  assert.ok(minR > 0.70 && maxR < 1.19 && maxR - minR > 0.3);
   assert.ok(minZ < -0.8 && maxZ > 0.8);
 });
 
@@ -303,6 +352,25 @@ test("lost WebGL context switches to the projected fallback", () => {
   assert.equal(h.children.length, 1);
   h.step(16);
   assert.ok(h.children[0].projected.length > 0);
+});
+
+test("context loss after hiding defers fallback allocation until the gate is visible", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  const old = h.children[0];
+  h.document.hidden = true;
+  h.document.dispatchEvent(new Event("visibilitychange"));
+  old.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+  assert.equal(h.canvases.length, 1, "hidden gate does not allocate a fallback canvas");
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.idles.size, 0);
+  h.document.hidden = false;
+  h.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(h.idles.size, 1, "fallback initialization is deferred to idle");
+  h.idle(); h.step(16);
+  assert.notEqual(h.children[0], old);
+  assert.ok(h.children[0].projected.length > 0);
+  assert.equal(h.uploads.length, 1, "lost WebGL context is not retried");
 });
 
 test("visibility, reveal, pagehide, and pending initialization are stopped and resumed", () => {
@@ -355,31 +423,26 @@ test("touch input does not move the globe", () => {
   assert.equal(h.writes.length, 0);
 });
 
-test("reduced motion freezes autonomous rotation and responds to pointer without easing", () => {
-  const h = harness();
-  h.preference.matches = true;
-  h.preference.dispatchEvent(new Event("change"));
-  h.activate(); h.idle(); h.step(16);
-  assert.equal(h.draws.length, 1);
-  assert.equal(h.frames.size, 0);
-  h.move(1000, 300); h.step(16);
-  assert.ok(h.position()[0] > 30);
-  assert.equal(h.frames.size, 0);
-  assert.equal(h.draws.length, 1);
-  h.window.innerWidth = 600;
-  h.window.dispatchEvent(new Event("resize"));
-  h.step(16);
-  assert.equal(h.draws.length, 2);
-  assert.deepEqual(h.draws[0], h.draws[1], "resize preserves the static angle");
-  h.preference.matches = false;
-  h.preference.dispatchEvent(new Event("change"));
-  h.step(16); h.step(16);
-  assert.equal(h.frames.size, 1);
-  assert.ok(h.draws.at(-1)[0] > h.draws[0][0]);
-  h.preference.matches = true;
-  h.preference.dispatchEvent(new Event("change"));
-  h.step(16);
-  assert.equal(h.frames.size, 0);
+test("rotation and pointer smoothing continue when reduced motion starts enabled or changes", () => {
+  for (const reducedMotion of [false, true]) {
+    const h = harness({ reducedMotion });
+    h.activate(); h.idle(); h.step(16); h.step(16);
+    assert.ok(h.draws[1][0] > h.draws[0][0], "rotation advances");
+    h.move(1000, 300); h.step(16);
+    const first = h.position()[0];
+    assert.ok(first > 0 && first < 10, "pointer displacement eases rather than snapping");
+    h.preference.matches = !reducedMotion;
+    h.preference.dispatchEvent(new Event("change"));
+    h.step(16);
+    assert.ok(h.position()[0] > first && h.position()[0] < 20, "preference changes preserve smoothing");
+    const angle = h.draws.at(-1)[0];
+    h.step(16);
+    assert.ok(h.draws.at(-1)[0] > angle, "rotation continues after preference changes");
+    assert.equal(h.frames.size, 1);
+    h.reset();
+    assert.equal(h.frames.size, 0);
+    assert.equal(h.writes.at(-1), "");
+  }
 });
 
 function lastWeights(h) {
@@ -413,6 +476,24 @@ test("fast cursor sweeps produce bounded local strokes and stronger scatter than
     "the vertex shader measures distance to the swept segment");
 });
 
+test("a slow sweep with small pointer jitter stays gentle and changes smoothly", () => {
+  const h = harness();
+  h.activate(); h.idle(); h.step(16);
+  h.move(450, 300); h.step(16);
+  const totals = [];
+  for (let i = 1; i <= 60; i++) {
+    h.move(450 + i * 0.8, 300 + (i % 2 ? 0.5 : -0.5));
+    h.step(16);
+    totals.push(lastWeights(h).reduce((sum, weight) => sum + Math.abs(weight), 0));
+  }
+  assert.ok(Math.max(...totals) > 0.02, 'slow movement still displaces nearby particles');
+  assert.ok(Math.max(...totals) < 0.22, 'small movements never inject fixed-strength flick pulses');
+  assert.ok(totals.every((total, index) => index === 0 || Math.abs(total - totals[index - 1]) < 0.12),
+    'small motion and direction jitter do not create abrupt strength changes');
+  h.step(700);
+  assert.equal(strongestStroke(h), 0);
+});
+
 test("scatter decays completely, uses bounded history, and never reallocates the particle buffer", () => {
   const h = harness();
   h.activate(); h.idle(); h.step(16);
@@ -430,7 +511,7 @@ test("scatter decays completely, uses bounded history, and never reallocates the
   assert.equal(h.uploads.length, 1, "the static particle buffer is uploaded once");
 });
 
-test("reduced motion and hidden or revealed gates clear pending scatter", () => {
+test("preference changes preserve scatter while hidden or revealed gates clear it", () => {
   const h = harness();
   h.activate(); h.idle(); h.step(16);
   h.move(400, 300); h.step(16);
@@ -439,15 +520,14 @@ test("reduced motion and hidden or revealed gates clear pending scatter", () => 
   h.preference.matches = true;
   h.preference.dispatchEvent(new Event("change"));
   h.step(16);
-  assert.equal(strongestStroke(h), 0, "reduced motion clears active impulses");
-  const draws = h.drawTimes.length;
+  assert.ok(strongestStroke(h) > 0, "preference changes preserve active impulses");
   h.move(400, 300); h.step(16);
   h.move(600, 300); h.step(16);
-  assert.equal(h.drawTimes.length, draws, "pointer movement does not animate the reduced-motion shell");
+  assert.ok(strongestStroke(h) > 0, "pointer movement still creates scatter");
   h.preference.matches = false;
   h.preference.dispatchEvent(new Event("change"));
   h.step(16);
-  assert.equal(strongestStroke(h), 0, "reduced-motion input is not replayed");
+  assert.ok(strongestStroke(h) > 0, "changing the preference preserves the current gesture");
   h.move(400, 300); h.step(16);
   h.move(600, 300); h.step(16);
   h.document.hidden = true;
@@ -490,6 +570,8 @@ test("2D fallback scatters nearby points within bounds and returns to the rotati
   const actual = moving.children[0].projected;
   const baseline = resting.children[0].projected;
   assert.equal(actual.length, 12000);
+  assert.ok(actual.every(point => point[2] >= 1.6), 'fallback dots keep a visible subpixel footprint');
+  assert.ok(actual.some(([x, y]) => x % 1 !== 0 && y % 1 !== 0), 'fallback geometry retains fractional positions for antialiasing');
   let changed = 0, maximum = 0;
   for (let i = 0; i < actual.length; i++) {
     const distance = Math.hypot(actual[i][0] - baseline[i][0], actual[i][1] - baseline[i][1]);

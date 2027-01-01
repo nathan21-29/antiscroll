@@ -6,6 +6,9 @@
   const maxTravel = 36;
   const deadZone = 12;
   const particleCount = 12000;
+  const baselineCount = 6000;
+  const haloStart = 11200;
+  const minPointRadius = 0.78;
   const maxPixelRatio = 1.5;
   const maxCanvasSize = 1024;
   const maxDrawRate = 90;
@@ -139,8 +142,15 @@
     };
   }
 
-  // A deterministic shell with uneven, winding filaments. The final two
-  // components control point brightness and size. No account data is involved.
+  function filamentAt(latitude, angle) {
+    const wave = 0.5 + 0.5 * Math.sin(angle * 2 + latitude * 9.5 + 1.8 * Math.sin(latitude * 5.2));
+    const fine = 0.5 + 0.5 * Math.sin(angle * 5 - latitude * 12 + 2.3);
+    const wave2 = wave * wave, fine2 = fine * fine;
+    return wave2 * wave2 * wave * 0.8 + fine2 * fine2 * fine2 * fine * 0.2;
+  }
+
+  // An evenly distributed base shell guarantees coverage. Additional points
+  // concentrate along winding filaments, with a sparse cloud beyond the rim.
   function makeParticles() {
     const points = new Float32Array(particleCount * stride);
     let seed = 0x68bc21eb;
@@ -148,20 +158,32 @@
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return seed / 4294967296;
     }
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
     for (let i = 0; i < particleCount; i++) {
-      const latitude = random() * 2 - 1;
-      const angle = random() * Math.PI * 2;
-      const wave = 0.5 + 0.5 * Math.sin(angle * 2 + latitude * 9.5 + 1.8 * Math.sin(latitude * 5.2));
-      const fine = 0.5 + 0.5 * Math.sin(angle * 5 - latitude * 12 + 2.3);
-      const filament = Math.pow(wave, 6) * 0.8 + Math.pow(fine, 9) * 0.2;
-      const radius = 0.88 + (random() - 0.5) * (0.08 + 0.40 * (1 - filament));
+      const halo = i >= haloStart;
+      let latitude, angle, filament;
+      if (i < baselineCount) {
+        latitude = (i + random()) * 2 / baselineCount - 1;
+        angle = i * goldenAngle + (random() - 0.5) * 0.055;
+        filament = filamentAt(latitude, angle);
+      } else {
+        for (let attempt = 0; attempt < 10; attempt++) {
+          latitude = random() * 2 - 1;
+          angle = random() * Math.PI * 2;
+          filament = filamentAt(latitude, angle);
+          if (halo || random() < 0.12 + 0.88 * filament) break;
+        }
+      }
+      const radius = halo ? 1.07 + 0.11 * random() :
+        0.89 + (random() - 0.5) * (0.08 + 0.24 * (1 - filament));
       const ring = Math.sqrt(1 - latitude * latitude) * radius;
       const offset = i * stride;
       points[offset] = ring * Math.cos(angle);
       points[offset + 1] = latitude * radius;
       points[offset + 2] = ring * Math.sin(angle);
-      points[offset + 3] = (0.12 + filament * 0.88) * (0.65 + random() * 0.35);
-      points[offset + 4] = 0.65 + random() * 0.7;
+      points[offset + 3] = halo ? 0.12 + 0.24 * ((1.18 - radius) / 0.11) :
+        (0.30 + filament * 0.62) * (0.8 + random() * 0.2);
+      points[offset + 4] = halo ? 0.95 + random() * 0.50 : 1.23 + random() * 0.62;
     }
     return points;
   }
@@ -179,11 +201,14 @@
     attribute vec2 appearance;
     uniform vec4 rotation;
     uniform float pixelRatio;
+    uniform float canvasHalfSize;
     uniform vec4 stroke0;
     uniform vec4 stroke1;
     uniform vec4 stroke2;
     uniform vec3 strokeWeights;
     varying float opacity;
+    varying highp vec2 pointCenter;
+    varying highp float pointRadius;
     vec2 scatter(vec2 point, vec4 stroke, float weight) {
       vec2 path = stroke.zw - stroke.xy;
       float along = clamp(dot(point - stroke.xy, path) / max(dot(path, path), 0.000001), 0.0, 1.0);
@@ -199,24 +224,31 @@
       p = vec3(p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx);
       // The rasterizer performs the perspective divide using clip-space w.
       gl_Position = vec4(p.xy * 0.80, 0.0, 1.0 - p.z * 0.12);
+      vec2 screen = gl_Position.xy / gl_Position.w;
       if (dot(abs(strokeWeights), vec3(1.0)) > 0.0) {
-        vec2 screen = gl_Position.xy / gl_Position.w;
         vec2 push = vec2(0.0);
         if (strokeWeights.x != 0.0) push += scatter(screen, stroke0, strokeWeights.x);
         if (strokeWeights.y != 0.0) push += scatter(screen, stroke1, strokeWeights.y);
         if (strokeWeights.z != 0.0) push += scatter(screen, stroke2, strokeWeights.z);
         push *= 0.14 / max(1.0, length(push));
         gl_Position.xy += push * gl_Position.w;
+        screen += push;
       }
-      gl_PointSize = max(1.0, pixelRatio * appearance.y * (1.0 + (p.z + 1.0) * 0.28));
-      opacity = appearance.x * (0.14 + 0.86 * smoothstep(-0.85, 0.8, p.z));
+      // Keep the continuous projected center and pad the sprite so coverage
+      // varies smoothly as the point moves between physical pixel centers.
+      pointCenter = (screen + vec2(1.0)) * canvasHalfSize;
+      pointRadius = max(${minPointRadius}, pixelRatio * appearance.y * (1.0 + (p.z + 1.0) * 0.28) * 0.5);
+      gl_PointSize = pointRadius * 2.0 + 2.0;
+      opacity = appearance.x * (0.26 + 0.74 * smoothstep(-0.85, 0.8, p.z));
     }`;
   const fragmentSource = `
-    precision mediump float;
+    precision highp float;
     varying float opacity;
+    varying highp vec2 pointCenter;
+    varying highp float pointRadius;
     void main() {
-      float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
-      float alpha = (1.0 - smoothstep(0.30, 1.0, d)) * opacity;
+      float d = length(gl_FragCoord.xy - pointCenter);
+      float alpha = (1.0 - smoothstep(pointRadius - 0.55, pointRadius + 0.55, d)) * opacity;
       gl_FragColor = vec4(0.941, 0.827, 0.788, alpha);
     }`;
 
@@ -260,6 +292,7 @@
       gl.vertexAttribPointer(appearance, 2, gl.FLOAT, false, stride * 4, 12);
       const rotation = gl.getUniformLocation(program, "rotation");
       const ratio = gl.getUniformLocation(program, "pixelRatio");
+      const canvasHalfSize = gl.getUniformLocation(program, "canvasHalfSize");
       const strokes = ["stroke0", "stroke1", "stroke2"].map(name => gl.getUniformLocation(program, name));
       const weights = gl.getUniformLocation(program, "strokeWeights");
       let hadStrokes = false;
@@ -272,6 +305,7 @@
           canvas.width = canvas.height = size;
           gl.viewport(0, 0, size, size);
           gl.uniform1f(ratio, pixelRatio);
+          gl.uniform1f(canvasHalfSize, size * 0.5);
         },
         draw(yaw, pitch, paths, strength, revision) {
           gl.clear(gl.COLOR_BUFFER_BIT);
@@ -301,11 +335,11 @@
   }
 
   // Project the same shell on the CPU when WebGL is unavailable or lost.
-  // Batch points by depth to keep canvas state changes bounded.
+  // Batch paths by brightness to avoid changing Canvas state for every dot.
   function createCanvas2D(canvas, points) {
     const context = canvas.getContext("2d");
     if (!context) return null;
-    const projected = new Float32Array(particleCount * 2);
+    const projected = new Float32Array(particleCount * 3);
     const bins = 8;
     const heads = new Int32Array(bins);
     const next = new Int32Array(particleCount);
@@ -329,7 +363,6 @@
         const half = size / 2;
         context.clearRect(0, 0, size, size);
         heads.fill(-1);
-        // Prepend in reverse order so each depth bin retains particle order.
         // Prepare swept bounds once per draw before projecting individual points.
         let segmentCount = 0;
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -351,7 +384,7 @@
           activeSegments[segmentCount++] = s;
         }
         for (let p = particleCount - 1; p >= 0; p--) {
-          const i = p * stride, j = p * 2;
+          const i = p * stride, j = p * 3;
           const x = points[i] * cy + points[i + 2] * sy;
           const z = -points[i] * sy + points[i + 2] * cy;
           const y = points[i + 1] * cx - z * sx;
@@ -388,10 +421,10 @@
           }
           projected[j] = half + screenX * half;
           projected[j + 1] = half - screenY * half;
+          projected[j + 2] = Math.max(minPointRadius, ratio * points[i + 4] * (1 + (depth + 1) * 0.28) * 0.5);
           const level = (depth + 0.85) / 1.65;
           const clampedLevel = level < 0 ? 0 : level > 1 ? 1 : level;
-          const brightness = points[i + 3] * (0.14 + 0.86 * clampedLevel);
-          // Shell brightness is nonnegative, so only the upper bin needs clamping.
+          const brightness = points[i + 3] * (0.26 + 0.74 * clampedLevel * clampedLevel * (3 - 2 * clampedLevel));
           const bin = Math.min(bins - 1, Math.floor(brightness * bins));
           next[p] = heads[bin];
           heads[bin] = p;
@@ -400,9 +433,18 @@
           context.fillStyle = colors[bin];
           context.beginPath();
           for (let p = heads[bin]; p !== -1; p = next[p]) {
-            const i = p * stride, j = p * 2;
-            const dot = ratio * points[i + 4] * (0.65 + points[i + 3] * 0.8);
-            context.rect(projected[j], projected[j + 1], dot, dot);
+            const j = p * 3, x = projected[j], y = projected[j + 1];
+            const radius = projected[j + 2];
+            // At tiny sizes a centered fractional rectangle is antialiased by
+            // the Canvas rasterizer with far less path tessellation. Larger
+            // particles use round edges where their silhouette is visible.
+            if (radius < 1.65) {
+              const half = Math.max(0.8, radius * 0.886);
+              context.rect(x - half, y - half, half * 2, half * 2);
+            } else {
+              context.moveTo(x + radius, y);
+              context.arc(x, y, radius, 0, Math.PI * 2);
+            }
           }
           context.fill();
         }
@@ -413,12 +455,11 @@
   }
 
   function mount(modal, glow) {
-    const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let reducedMotion = motionPreference.matches;
     const glowStyle = glow.style;
     let x = 0, y = 0, targetX = 0, targetY = 0;
     let frame = null, idle = null, previousTime = null, budget = null;
     let elapsedRotation = 0, renderer = null, canvas = null, points = null;
+    let fallbackRequired = false;
     let canvasSize = 0, canvasRatio = 0;
     let globeWidth = 0;
     const paths = new Float32Array(strokeCount * 4);
@@ -454,28 +495,38 @@
       if (pending && globeWidth > 0) {
         const scale = 2 / globeWidth;
         const centerX = window.innerWidth / 2 + x, centerY = window.innerHeight / 2 + y;
-        const forward = (pointerX - startX) * (startX - strokeStartX) +
-          (pointerY - startY) * (startY - strokeStartY);
+        const dx = pointerX - startX, dy = pointerY - startY;
+        const distance = Math.hypot(dx, dy);
+        const speed = distance / Math.max(8, pointerTime - startTime);
+        // Approach zero smoothly for very slow motion instead of injecting a
+        // fixed-strength pulse each time the pointer moves by a single pixel.
+        const force = -Math.expm1(-speed * 0.85);
+        const forward = dx * (startX - strokeStartX) + dy * (startY - strokeStartY);
+        const gentle = force < 0.3 && strengths[0] < 0.3;
+        const sameDirection = forward >= 0 || (gentle && distance <= 6);
         const merge = strokeLength > 0 && pointerTime - strokeStartTime < strokeMergeMs &&
-          pointerTime - strokeTimes[0] < 45 && forward >= 0;
+          pointerTime - strokeTimes[0] < 45 && sameDirection;
         if (!merge) {
           paths.copyWithin(4, 0, (strokeCount - 1) * 4);
           for (let i = strokeCount - 1; i > 0; i--) {
             strengths[i] = strengths[i - 1];
             strokeTimes[i] = strokeTimes[i - 1];
           }
-          paths[0] = (startX - centerX) * scale;
-          paths[1] = (centerY - startY) * scale;
           strokeStartX = startX;
           strokeStartY = startY;
           strokeStartTime = pointerTime;
           strokeLength = Math.min(strokeCount, strokeLength + 1);
         }
+        // Reproject both ends together while cursor parallax moves the globe.
+        paths[0] = (strokeStartX - centerX) * scale;
+        paths[1] = (centerY - strokeStartY) * scale;
         paths[2] = (pointerX - centerX) * scale;
         paths[3] = (centerY - pointerY) * scale;
-        const speed = Math.hypot(pointerX - startX, pointerY - startY) / Math.max(8, pointerTime - startTime);
-        const force = 0.25 + Math.min(0.75, speed * 0.35);
-        strengths[0] = merge ? Math.max(force, strengths[0] * Math.exp(-(pointerTime - strokeTimes[0]) / 80)) : force;
+        if (merge) {
+          const delta = pointerTime - strokeTimes[0];
+          if (gentle) strengths[0] += (force - strengths[0]) * -Math.expm1(-delta / 40);
+          else strengths[0] = Math.max(force, strengths[0] * Math.exp(-delta / 80));
+        } else strengths[0] = force;
         strokeTimes[0] = pointerTime;
         revision++;
         pending = false;
@@ -496,8 +547,9 @@
       if (!canvas || !renderer) return;
       const width = glow.getBoundingClientRect().width;
       globeWidth = width;
-      const ratio = Math.min(maxPixelRatio, window.devicePixelRatio || 1) * budget.scale;
-      const size = Math.max(1, Math.min(maxCanvasSize, Math.round(width * ratio)));
+      const requestedRatio = Math.min(maxPixelRatio, window.devicePixelRatio || 1) * budget.scale;
+      const size = Math.max(1, Math.min(maxCanvasSize, Math.round(width * requestedRatio)));
+      const ratio = width > 0 ? size / width : requestedRatio;
       if (size !== canvasSize || ratio !== canvasRatio) {
         renderer.resize(size, ratio);
         canvasSize = size;
@@ -523,8 +575,13 @@
           if (canvas !== next) return;
           renderer?.dispose();
           renderer = null;
-          addCanvas(true);
-          scheduleFrame();
+          fallbackRequired = true;
+          // Context loss can arrive after the gate was hidden or revealed.
+          // Defer allocating and sizing the CPU fallback until it is visible.
+          if (visible()) {
+            addCanvas(true);
+            scheduleFrame();
+          }
         });
         installCanvas(next, nextRenderer);
       }
@@ -549,9 +606,9 @@
       if (!active) return;
       const delta = previousTime === null ? 0 : Math.max(0, timestamp - previousTime);
       previousTime = timestamp;
-      if (!reducedMotion) elapsedRotation += delta;
+      elapsedRotation += delta;
       if (x !== targetX || y !== targetY) {
-        const blend = reducedMotion ? 1 : -Math.expm1(-delta / smoothingMs);
+        const blend = -Math.expm1(-delta / smoothingMs);
         x += (targetX - x) * blend;
         y += (targetY - y) * blend;
         if (Math.abs(targetX - x) <= settlePixels && Math.abs(targetY - y) <= settlePixels) {
@@ -560,18 +617,20 @@
         }
         writePosition();
       }
-      if (renderer && !reducedMotion && budget.observe(delta)) resizeCanvas();
-      if (renderer && (needsDraw || (!reducedMotion && budget.ready(timestamp)))) {
-        if (!reducedMotion && (pending || strokeLength)) updateStrokes(timestamp);
+      if (renderer && budget.observe(delta)) resizeCanvas();
+      if (renderer && (needsDraw || budget.ready(timestamp))) {
+        if (pending || strokeLength) updateStrokes(timestamp);
+        // Ease the rotation speed gently without changing its average rate.
         // The pitch changes slowly as the shell turns, revealing new angles.
-        renderer.draw(0.00018 * elapsedRotation + 0.45, 0.35 + 0.30 * Math.sin(elapsedRotation * 0.00007),
+        const yaw = 0.45 + 0.00018 * elapsedRotation + 0.08 * Math.sin(elapsedRotation * 0.00032);
+        renderer.draw(yaw, 0.35 + 0.30 * Math.sin(elapsedRotation * 0.00007),
           paths, weights, revision);
         budget.didDraw(timestamp);
         needsDraw = false;
       }
       // This callback has already checked visibility. Avoid repeating the
       // scheduling and DOM checks on every frame.
-      if ((renderer && !reducedMotion) || x !== targetX || y !== targetY) frame = requestAnimationFrame(render);
+      if (renderer || x !== targetX || y !== targetY) frame = requestAnimationFrame(render);
       else previousTime = null;
     }
 
@@ -586,7 +645,7 @@
           idle = null;
           if (!visible()) return;
           if (!points) points = makeParticles();
-          addCanvas(false);
+          addCanvas(fallbackRequired);
           scheduleFrame();
         }, { timeout: 350 });
       }
@@ -607,7 +666,7 @@
 
     modal.addEventListener("pointermove", event => {
       if (!visible() || event.pointerType === "touch") return;
-      if (renderer && !reducedMotion && globeWidth > 0) {
+      if (renderer && globeWidth > 0) {
         const now = performance.now();
         if (!pointerKnown || now - pointerTime >= pointerTimeout) {
           pointerX = event.clientX;
@@ -662,13 +721,6 @@
         if (renderer) scheduleFrame();
       }
     }, { passive: true });
-    motionPreference.addEventListener("change", () => {
-      reducedMotion = motionPreference.matches;
-      clearStrokes();
-      needsDraw = true;
-      previousTime = null;
-      if (visible()) scheduleFrame();
-    });
     return { activate, reset };
   }
 
