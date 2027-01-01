@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifestPath = path.join(root, "manifest.json");
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 const productionFiles = [
   "manifest.json",
+  "LICENSE.txt",
   "assets/lock.svg",
   "assets/montserrat-latin.woff2",
   "assets/Montserrat-OFL.txt",
@@ -21,6 +23,7 @@ const productionFiles = [
   "content/gate.js",
   "content/glow.js",
   "content/navigation.js",
+  "content/send-activity.js",
   "content/observation-session.js",
   "content/styles.css",
   "options/index.html",
@@ -46,12 +49,13 @@ function localPath(reference, base = "") {
 }
 
 const included = new Set(productionFiles);
+if (included.size !== productionFiles.length) fail("duplicate production file");
 for (const file of productionFiles) {
   const absolute = path.join(root, file);
   if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) fail(`missing production file ${file}`);
 }
 
-if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(manifest.version ?? "")) fail("manifest version is missing or invalid");
+if (!/^\d+\.\d+\.\d+$/.test(manifest.version ?? "")) fail("manifest version is missing or invalid");
 if (manifest.manifest_version !== 2) fail("expected a Firefox Manifest V2 add-on");
 
 const toolbarIcon = manifest.browser_action?.default_icon;
@@ -81,39 +85,63 @@ if (process.exitCode) process.exit(process.exitCode);
 console.log(`Verified AntiScroll ${manifest.version}: ${productionFiles.length} production files, all local manifest and options-page paths included.`);
 
 const args = process.argv.slice(2);
-const checkOnly = args.includes("--check");
-const outputArg = args.indexOf("--out");
-if (args.some(argument => argument !== "--check" && argument !== "--out" &&
-    (outputArg < 0 || argument !== args[outputArg + 1]))) {
+const checkOnly = args.length === 1 && args[0] === "--check";
+const customOutput = args.length === 2 && args[0] === "--out" && !args[1].startsWith("--");
+if (args.length && !checkOnly && !customOutput) {
   console.error("Usage: node scripts/package.mjs [--check | --out <archive.zip>]");
   process.exit(2);
 }
-if (outputArg >= 0 && (!args[outputArg + 1] || args[outputArg + 1] === "--check" ||
-    args.indexOf("--out", outputArg + 1) >= 0 || checkOnly)) {
-  console.error("--out needs one destination and cannot be combined with --check.");
-  process.exit(2);
-}
 if (checkOnly) process.exit(0);
-if (process.platform !== "win32") {
-  console.error("Archive creation currently uses Windows PowerShell Compress-Archive; run --check on other platforms.");
+const output = customOutput ? path.resolve(args[1]) : path.join(root, "dist", `AntiScroll-v${manifest.version}-beta.zip`);
+if (path.extname(output).toLowerCase() !== ".zip") {
+  console.error("The archive destination must have a .zip extension.");
   process.exit(2);
 }
-
-const output = outputArg >= 0 ? path.resolve(args[outputArg + 1]) : path.join(root, "dist", `AntiScroll-v${manifest.version}-beta.zip`);
+if (process.platform !== "win32") {
+  console.error("Archive creation currently uses the Windows .NET ZIP library; run --check on other platforms.");
+  process.exit(2);
+}
 const stage = fs.mkdtempSync(path.join(os.tmpdir(), "antiscroll-package-"));
+const archive = `${stage}.zip`;
 try {
+  const hashes = new Map();
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
   for (const file of productionFiles) {
     const target = path.join(stage, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(path.join(root, file), target);
+    const bytes = fs.readFileSync(path.join(root, file));
+    hashes.set(file, sha256(bytes));
+    fs.writeFileSync(target, bytes);
   }
-  fs.mkdirSync(path.dirname(output), { recursive: true });
   const quote = value => `'${value.replaceAll("'", "''")}'`;
-  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Compress-Archive -Path (Join-Path ${quote(stage)} '*') -DestinationPath ${quote(output)} -Force`], { stdio: "inherit" });
-  console.log(`Created unsigned local beta archive: ${output}`);
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory(${quote(stage)}, ${quote(archive)})`], { stdio: "inherit" });
+  // Read the actual ZIP entries using the platform ZIP library and compare them
+  // with the source bytes captured before packaging.
+  const inspect = `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem;
+    $zip = [System.IO.Compression.ZipFile]::OpenRead(${quote(archive)});
+    try {
+      $rows = @(foreach ($entry in $zip.Entries) {
+        if ($entry.FullName.EndsWith('/')) { continue }
+        $stream = $entry.Open(); $hash = [System.Security.Cryptography.SHA256]::Create();
+        try { @{ name = $entry.FullName.Replace('\\', '/'); hash = ([BitConverter]::ToString($hash.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() } }
+        finally { $stream.Dispose(); $hash.Dispose() }
+      });
+      ConvertTo-Json -InputObject $rows -Compress
+    } finally { $zip.Dispose() }`;
+  const entries = JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", inspect], { encoding: "utf8" }).replace(/^\uFEFF/, ""));
+  const seen = new Set();
+  for (const entry of entries) {
+    if (seen.has(entry.name) || hashes.get(entry.name) !== entry.hash) throw new Error(`unexpected or changed ZIP entry ${entry.name}`);
+    seen.add(entry.name);
+  }
+  if (seen.size !== hashes.size) throw new Error("ZIP is missing production files");
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  fs.copyFileSync(archive, output);
+  console.log(`Created and verified unsigned local beta archive: ${output}`);
 } catch (error) {
   console.error(`Could not create the beta archive: ${error.message}`);
   process.exitCode = 1;
 } finally {
+  fs.rmSync(archive, { force: true });
   fs.rmSync(stage, { recursive: true, force: true });
 }

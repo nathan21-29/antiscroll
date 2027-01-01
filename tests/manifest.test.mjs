@@ -22,6 +22,7 @@ test('gate assets run at document_start on top-level Instagram pages', () => {
     'content/observation-session.js',
     'shared/routes.js',
     'content/navigation.js',
+    'content/send-activity.js',
     'shared/challenge.js',
     'content/challenge.js',
     'content/controller.js',
@@ -98,4 +99,13 @@ test('only the bundled font is exposed as a web-accessible resource', async () =
   assert.equal(font.subarray(0, 4).toString('ascii'), 'wOF2');
   const license = await readFile(new URL('../assets/Montserrat-OFL.txt', import.meta.url), 'utf8');
   assert.match(license, /SIL Open Font License, Version 1\.1/);
+});
+
+test('distribution licenses include the project and font license terms', async () => {
+  const project = await readFile(new URL('../LICENSE.txt', import.meta.url), 'utf8');
+  const font = await readFile(new URL('../assets/Montserrat-OFL.txt', import.meta.url), 'utf8');
+  assert.match(project, /Apache License\s+Version 2\.0/);
+  assert.match(project, /END OF TERMS AND CONDITIONS/);
+  assert.match(font, /Copyright .*Montserrat/);
+  assert.match(font, /DISCLAIMER/i);
 });

@@ -55,8 +55,9 @@
   }
 
   // The caller is responsible for confirming an active DM authorization and
-  // a genuine same-tab click on a verified conversation message link. A route
-  // change alone is never evidence of shared-media provenance.
+  // a genuine same-tab click on a verified conversation message link or its
+  // confirmed native media preview. A route change alone is never evidence of
+  // shared-media provenance.
   function createMediaGrant({ origin, destination, now, deadline = null, trusted = false }) {
     if (trusted !== true || !Number.isFinite(now) ||
         (deadline !== null && (!Number.isFinite(deadline) || deadline <= now))) return null;

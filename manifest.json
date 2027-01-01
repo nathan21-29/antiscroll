@@ -49,6 +49,7 @@
         "content/observation-session.js",
         "shared/routes.js",
         "content/navigation.js",
+        "content/send-activity.js",
         "shared/challenge.js",
         "content/challenge.js",
         "content/controller.js"

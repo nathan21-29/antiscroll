@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import '../shared/settings.js';
 import '../shared/challenge.js';
 
-const { createChallenge, matchesText, isComplete } = globalThis.AntiScrollChallenge;
+const { createChallenge, matchesText, isValidChallenge, isComplete } = globalThis.AntiScrollChallenge;
 const counts = globalThis.AntiScrollSettings.wordCounts;
 const uiSource = await readFile(new URL('../content/challenge.js', import.meta.url), 'utf8');
 
@@ -50,6 +50,17 @@ test('strict typing and elapsed time are both required, including the exact dead
   assert.equal(isComplete(challenge, prompt, challenge.readyAt + 1), true);
   assert.equal(isComplete(challenge, prompt, Infinity), false);
   assert.equal(isComplete(null, prompt, challenge.readyAt), false);
+});
+
+test('malformed challenge records cannot be completed', () => {
+  const challenge = createChallenge({ wordCount: 10, waitMs: 1000, now: 1000 });
+  assert.equal(isValidChallenge(challenge), true);
+  for (const change of [{ id: '' }, { id: 'x'.repeat(129) }, { readyAt: -1 },
+    { wordCount: 1, prompt: 'word' }, { wordCount: 15 }, { prompt: 'x'.repeat(2001) }]) {
+    const malformed = { ...challenge, ...change };
+    assert.equal(isValidChallenge(malformed), false);
+    assert.equal(isComplete(malformed, malformed.prompt, 3000), false);
+  }
 });
 
 class FakeNode {
@@ -362,6 +373,37 @@ test('paste and drop are prevented, wait-first completion still requires typing,
   assert.equal(ui.root.focused, ui.continueButton);
   await ui.startButton.dispatch('click');
   assert.equal(ui.calls.length, 2);
+});
+
+test('bulk insertion is rejected even if beforeinput is absent', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  ui.input.value = ui.challenge.prompt.slice(0, 3);
+  await ui.input.dispatch('input', { inputType: 'insertText' });
+  const prefix = ui.input.value;
+  ui.advance(ui.challenge.readyAt);
+  for (const inputType of ['insertFromPaste', 'insertFromPasteAsQuotation', 'insertFromDrop',
+    'insertFromYank', 'insertReplacementText']) {
+    assert.equal((await ui.input.dispatch('beforeinput', { inputType })).prevented, true);
+    ui.input.value = ui.challenge.prompt;
+    await ui.input.dispatch('input', { inputType });
+    assert.equal(ui.input.value, prefix);
+    assert.equal(ui.startButton.disabled, true);
+  }
+  ui.input.value = ui.challenge.prompt;
+  await ui.input.dispatch('input', { inputType: 'insertText' });
+  assert.equal(ui.startButton.disabled, false);
+});
+
+test('invalid challenge responses cannot mount a typing session', async () => {
+  const ui = createUIHarness({ start: () => ({ id: 'bad', readyAt: -1, wordCount: 1, prompt: 'word' }) });
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  assert.equal(ui.timerActive(), false);
+  assert.equal(ui.track.children.length, 0);
+  assert.equal(ui.startButton.disabled, true);
+  assert.equal(ui.continueButton.hidden, false);
 });
 
 test('hiding a pending challenge cancels its identity and ignores late start responses', async () => {

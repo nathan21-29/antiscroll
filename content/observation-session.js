@@ -33,7 +33,13 @@
   function expireNativeLease() {
     if (!active || nativeLeaseUntil === null) return;
     const now = performance.now();
-    if (now < nativeLeaseUntil) return;
+    if (now < nativeLeaseUntil) {
+      // Timers may run slightly early after delay rounding. Keep the lease
+      // bounded even when no further badge or controller events arrive.
+      clearTimeout(nativeLeaseTimer);
+      nativeLeaseTimer = setTimeout(expireNativeLease, nativeLeaseUntil - now);
+      return;
+    }
     // Only a request started after this window can establish a new native
     // positive. Delayed startup responses cannot renew the same episode.
     acceptNativeSince = performance.timeOrigin + nativeLeaseUntil;

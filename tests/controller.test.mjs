@@ -74,6 +74,7 @@ function harness(initialPath = thread) {
         };
       },
     },
+    AntiScrollSendActivity: { start(callbacks) { gate.sendActivity = callbacks; return { reset() {} }; } },
     setTimeout(callback, delay) {
       const id = ++nextTimer;
       timers.set(id, { callback, due: elapsed + delay });
@@ -90,7 +91,7 @@ function harness(initialPath = thread) {
       },
     },
     AntiScrollGate: {
-      cover(message) { gate.covered = true; gate.message = message; },
+      cover(message, phase) { gate.covered = true; gate.message = message; gate.phase = phase; },
       reveal() { gate.covered = false; gate.reveals += 1; },
       isCovered() { return gate.covered; },
       setRecovery(callback) { gate.recovery = callback; },
@@ -178,6 +179,33 @@ test('initial access stays covered until the matching handshake and ignores untr
   assert.equal(h.gate.available, true);
 });
 
+test('the gate distinguishes checking, positive evidence, inbox handoff and a completed pause', async () => {
+  const h = harness('/');
+  assert.equal(h.gate.phase, 'checking');
+  await h.reply(h.latestHello(), access('BLOCKED', 1));
+  assert.equal(h.gate.phase, 'paused');
+  h.setClock(10);
+  h.setBadge('positive', 1);
+  assert.equal(h.gate.phase, 'found', 'reliable evidence updates the covered screen before authorization');
+  assert.equal(h.gate.covered, true);
+  await h.reply(h.latestHello(), access('DM_UNREAD', 2));
+  assert.deepEqual(h.routeActions, [['replace', '/direct/inbox/']]);
+  assert.equal(h.gate.phase, 'found');
+  assert.equal(h.gate.covered, true);
+  assert.equal(h.gate.available, true);
+
+  h.setPath('/direct/inbox/');
+  h.window.navigation.emit('currententrychange');
+  await h.reply(h.latestHello(), access('DM_UNREAD', 3));
+  assert.equal(h.gate.covered, false, 'allowed messaging reveals without waiting for extra animation');
+
+  h.setPath('/explore/');
+  h.window.navigation.emit('currententrychange');
+  await h.reply(h.latestHello(), access('DM_UNREAD', 4));
+  assert.equal(h.gate.phase, 'paused');
+  assert.equal(h.gate.available, true);
+});
+
 test('title-only updates preserve reliable badge event time when a background restarts', async () => {
   const h = harness();
   h.setClock(10);
@@ -210,6 +238,7 @@ test('rapid positive then zero badge updates keep the newest zero handshake auth
   h.setClock(10);
   h.setBadge('positive', 1);
   const positiveHello = h.latestHello();
+  assert.equal(h.gate.phase, 'found');
   assert.equal(positiveHello.message.kind, 'positive');
   assert.equal(positiveHello.message.sequence, initial.message.sequence + 1);
 
@@ -219,6 +248,7 @@ test('rapid positive then zero badge updates keep the newest zero handshake auth
   h.setClock(51);
   h.setBadge('zero', 0);
   const zeroHello = h.latestHello();
+  assert.equal(h.gate.phase, 'paused', 'a superseding zero clears the positive handoff status');
   assert.equal(zeroHello.message.kind, 'zero');
   assert.equal(zeroHello.message.count, 0);
   assert.equal(zeroHello.message.sequence, positiveHello.message.sequence + 1);
@@ -392,6 +422,50 @@ function timedAccess(mode, revision, deadline, durationMs) {
   message.snapshot[mode === 'FULL' ? 'fullDurationMs' : 'dmDurationMs'] = durationMs;
   return message;
 }
+
+test('outgoing confirmation is enabled during reliable zero-unread grace and stops at expiry', async () => {
+  const h = harness();
+  const grace = timedAccess('DM_GRACE', 1, timeOrigin + 1000, 1000);
+  Object.assign(grace.snapshot, { unread: 'zero', dmMode: 'DM_GRACE', dmDeadline: timeOrigin + 1000 });
+  await h.reply(h.latestHello(), grace);
+  assert.equal(h.gate.sendActivity.eligible(), true);
+  h.gate.sendActivity.onSent();
+  assert.equal(h.requests.at(-1).message.type, 'antiscroll:message-sent');
+
+  h.message({ ...grace, revision: 2, snapshot: { ...grace.snapshot, unread: 'unknown' } });
+  assert.equal(h.gate.sendActivity.eligible(), false);
+  h.message({ ...grace, revision: 3 });
+  h.setClock(1001, timeOrigin - 500);
+  assert.equal(h.gate.sendActivity.eligible(), false, 'a throttled timer or backward wall clock cannot permit a late send');
+});
+
+test('a send session remains renewable while unread authorization has priority', async () => {
+  const h = harness();
+  const unread = access('DM_UNREAD', 1);
+  unread.snapshot.sendDeadline = timeOrigin + 1000;
+  await h.reply(h.latestHello(), unread);
+  assert.equal(h.gate.covered, false);
+  assert.equal(h.gate.sendActivity.eligible(), true);
+  h.setClock(1001);
+  assert.equal(h.gate.sendActivity.eligible(), false);
+});
+
+test('an older send-action reply cannot redirect a newer full browsing grant', async () => {
+  const h = harness('/explore/');
+  await h.reply(h.latestHello(), access('BLOCKED', 1));
+  const action = h.gate.challenge.startSend();
+  const request = h.requests.at(-1);
+  assert.equal(request.message.type, 'antiscroll:start-send');
+  const sendDeadline = timeOrigin + 300000;
+  const full = timedAccess('FULL', 3, timeOrigin + 300000, 300000);
+  full.snapshot.sendDeadline = sendDeadline;
+  h.message(full);
+  await h.reply(request, { ...access('DM_SEND', 2, sendDeadline),
+    snapshot: { mode: 'DM_SEND', deadline: sendDeadline, sendDeadline } });
+  assert.equal(await action, true);
+  assert.equal(h.gate.covered, false);
+  assert.deepEqual(h.routeActions, []);
+});
 
 test('countdown follows shared grace resets and disappears when unread or locally expired', async () => {
   const h = harness();

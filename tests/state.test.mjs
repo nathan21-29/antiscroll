@@ -209,3 +209,72 @@ test('session reset invalidates all grants and creates a distinct checking episo
   const reset = transition(full, { type: 'reset' }, now + 5);
   assert.deepEqual(reset, create(now + 5));
 });
+
+test('manual DM access lasts five minutes, renews on send and preserves the deadline through observations and restore', () => {
+  const settings = { graceSeconds: 3, browseSeconds: 10 };
+  const start = (state, at) => transition(state, { type: 'start-send' }, at, settings);
+  const sent = (state, at) => transition(state, { type: 'message-sent' }, at, settings);
+  const initial = create(now);
+  assert.equal(start(initial, now), initial);
+  const blocked = observe(initial, 'zero', now + 1);
+  const manual = start(blocked, now + 2);
+  assert.equal(snapshot(manual, now + 2).mode, 'DM_SEND');
+  assert.equal(snapshot(manual, now + 2).dmDurationMs, 300_000);
+  assert.equal(nextDeadline(manual), now + 300_002);
+  assert.equal(start(manual, now + 1000), manual);
+  const positive = observe(manual, 'positive', now + 2000, settings);
+  const zero = observe(positive, 'zero', now + 2050, settings);
+  const unknown = observe(zero, 'unknown', now + 2100, settings);
+  assert.equal(snapshot(unknown, now + 2100).deadline, manual.sendDeadline);
+  assert.equal(activity(unknown, now + 2200, settings).sendDeadline, manual.sendDeadline);
+  const restored = restore(JSON.parse(JSON.stringify(unknown)), now + 2300, settings);
+  assert.equal(snapshot(restored, now + 2300).deadline, manual.sendDeadline);
+  const renewed = sent(restored, now + 9000);
+  assert.equal(renewed.sendDeadline, now + 309_000);
+  assert.equal(renewed.fullDeadline, null);
+  assert.equal(snapshot(renewed, renewed.sendDeadline).mode, 'BLOCKED');
+  assert.equal(sent(renewed, renewed.sendDeadline).sendDeadline, null);
+  const legacy = { ...manual }; delete legacy.sendDeadline;
+  assert.equal(restore(legacy, now + 2300, settings).sendDeadline, null);
+});
+
+test('manual DM access is independent of full access, unread and longer grace', () => {
+  const blocked = observe(create(now), 'zero', now + 1);
+  const manual = transition(blocked, { type: 'start-send' }, now + 2);
+  const full = startFull(manual, now + 3, { browseSeconds: 5 });
+  assert.equal(snapshot(full, now + 4).mode, 'FULL');
+  assert.equal(snapshot(full, full.fullDeadline).mode, 'DM_SEND');
+  const positive = observe(manual, 'positive', now + 100);
+  assert.equal(snapshot(positive, manual.sendDeadline).mode, 'DM_UNREAD');
+  const longGrace = observe(positive, 'zero', now + 101, { graceSeconds: 600 });
+  assert.equal(snapshot(longGrace, now + 101).mode, 'DM_GRACE');
+  assert.equal(snapshot(longGrace, now + 101).deadline, longGrace.dmDeadline);
+  assert.equal(restore({ ...manual, sendDeadline: Infinity }, now + 100).dmMode, 'BLOCKED');
+});
+
+test('confirmed sends renew only live, known-zero grace and preserve independent send access', () => {
+  const settings = { graceSeconds: 5 };
+  const sent = (state, at) => transition(state, { type: 'message-sent' }, at, settings);
+  const positive = observe(create(now), 'positive', now + 1, settings);
+  const grace = observe(positive, 'zero', now + 2, settings);
+  const renewed = sent(grace, now + 1000);
+  assert.equal(renewed.dmDeadline, now + 6000);
+  assert.equal(renewed.dmDurationMs, 5000);
+  assert.equal(renewed.sendDeadline, null);
+  assert.equal(sent(grace, grace.dmDeadline).dmMode, 'BLOCKED', 'a late confirmation cannot resurrect grace');
+  const unknown = observe(grace, 'unknown', now + 3, settings);
+  assert.equal(sent(unknown, now + 4).dmDeadline, grace.dmDeadline, 'unknown cannot renew grace');
+  const temporary = observe(positive, 'unknown', now + 3, settings);
+  assert.equal(sent(temporary, now + 4), temporary);
+  assert.equal(sent(positive, now + 4), positive);
+
+  const manual = transition(grace, { type: 'start-send' }, now + 5, settings);
+  const both = sent(manual, now + 1000);
+  assert.equal(both.sendDeadline, now + 301000);
+  assert.equal(both.dmDeadline, now + 6000);
+  const unread = observe(both, 'positive', now + 1001, settings);
+  const view = snapshot(unread, now + 1002);
+  assert.equal(view.mode, 'DM_UNREAD', 'unread access has no displayed expiry');
+  assert.equal(view.deadline, null);
+  assert.equal(view.sendDeadline, both.sendDeadline, 'the independent send grant remains available');
+});

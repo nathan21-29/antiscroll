@@ -65,6 +65,11 @@ function createSessionHarness({ timeOrigin = 1_000_000 } = {}) {
     replaceRoot() { root = {}; },
     setNow(value) { now = value; },
     setDateNow(value) { dateNow = value; },
+    fireNextTimerEarly() {
+      const [id, timer] = timers.entries().next().value;
+      timers.delete(id);
+      timer.callback();
+    },
     runTimers() {
       for (const [id, timer] of timers) {
         if (timer.due <= now) {
@@ -214,6 +219,17 @@ test('native-only positive expires to unknown; startup responses do not extend o
   h.send(graphMessage({ count: 3 }, { requestStartedAt: 1_003_500, reliableAt: 1_003_999 }));
   assert.equal(h.api.getCurrent().kind, 'positive');
   assert.equal(h.api.getCurrent().nativeLeaseUntil, 1_007_000);
+});
+
+test('an early native lease timer is rescheduled until the actual deadline', () => {
+  const h = createSessionHarness();
+  h.send(graphMessage({}));
+  h.setNow(3009.5);
+  h.fireNextTimerEarly();
+  assert.equal(h.api.getCurrent().kind, 'positive');
+  h.setNow(3010);
+  h.runTimers();
+  assert.equal(h.api.getCurrent().kind, 'unknown');
 });
 
 test('a reliable DOM positive cancels the native-only lease and outranks delayed native data', () => {

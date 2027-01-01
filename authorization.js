@@ -15,6 +15,10 @@
   const ephemeralTabs = new Map();
   const instance = crypto.randomUUID();
   const nativeLeaseMs = 3000;
+  // Firefox can round or jitter high-resolution clocks independently in
+  // content and extension contexts. Allow two 100 ms buckets of skew, then
+  // clamp to the background clock before using the timestamp for ordering.
+  const observationClockSkewMs = 200;
   let settings = AntiScrollSettings.defaults;
   let storageReadable = true;
   let queue = Promise.resolve();
@@ -184,11 +188,12 @@
   async function transition(ctx, event, observation) {
     await ensureContext(ctx);
     const now = Date.now();
-    if (now < ctx.state.updatedAt) {
+    if (now < ctx.state.updatedAt || now < ctx.latestReliableAt) {
       ctx.sourceTab = null;
       ctx.latestReliableAt = -Infinity;
       ctx.nativeLeaseDeadline = null;
       ctx.nativeLeaseBoundary = null;
+      ctx.state = authority.transition(ctx.state, { type: "clock-rollback" }, now, settings);
     }
     expireNativeLease(ctx, now);
     const previous = ctx.state;
@@ -206,7 +211,7 @@
       } catch {
         ctx.storageHealthy = false;
         ctx.lastSaved = null;
-        if (event.type === "start-full") ctx.state = previous;
+        if (["start-full", "start-send", "message-sent"].includes(event.type)) ctx.state = previous;
         for (const tabId of challenges.keys()) invalidateChallenge(tabId);
         if ([...documents.values()].some(document => document.partitionKey === ctx.key)) {
           ctx.retryTimer = setTimeout(() => tick(ctx.key), 1000);
@@ -274,7 +279,8 @@
       (message.count === undefined || (message.kind === "unknown" && message.count === null) ||
         (message.kind === "zero" && message.count === 0) ||
         (message.kind === "positive" && Number.isSafeInteger(message.count) && message.count > 0)) &&
-      Number.isFinite(message.reliableAt) && message.reliableAt >= 0;
+      Number.isFinite(message.reliableAt) && message.reliableAt >= 0 &&
+      message.reliableAt <= Date.now() + observationClockSkewMs;
   }
 
   async function observe(ctx, tabId, document, message) {
@@ -288,18 +294,20 @@
       ctx.sourceTab = null;
       ctx.nativeLeaseDeadline = null;
     } else {
-      if (message.reliableAt < ctx.latestReliableAt) return transition(ctx, { type: "tick" });
+      // Rounded or jittered clocks must never create a future ordering boundary.
+      const reliableAt = Math.min(message.reliableAt, Date.now());
+      if (reliableAt < ctx.latestReliableAt) return transition(ctx, { type: "tick" });
       if (message.source === "graphql") {
         if (ctx.sourceTab !== null && ctx.nativeLeaseDeadline === null && ctx.state?.unread === "positive") return transition(ctx, { type: "tick" });
         const now = Date.now();
-        const previousBoundary = ctx.nativeLeaseBoundary !== null && message.reliableAt < ctx.nativeLeaseBoundary ? ctx.nativeLeaseBoundary : Infinity;
-        const proposed = Math.floor(Math.min(message.reliableAt + nativeLeaseMs, now + nativeLeaseMs,
+        const previousBoundary = ctx.nativeLeaseBoundary !== null && reliableAt < ctx.nativeLeaseBoundary ? ctx.nativeLeaseBoundary : Infinity;
+        const proposed = Math.floor(Math.min(reliableAt + nativeLeaseMs, now + nativeLeaseMs,
           Number.isFinite(message.nativeLeaseUntil) ? message.nativeLeaseUntil : Infinity, previousBoundary));
         if (proposed <= now) return transition(ctx, { type: "tick" });
         ctx.nativeLeaseDeadline = Math.min(ctx.nativeLeaseDeadline ?? Infinity, proposed);
         ctx.nativeLeaseBoundary = ctx.nativeLeaseDeadline;
       } else { ctx.nativeLeaseDeadline = null; ctx.nativeLeaseBoundary = null; }
-      ctx.latestReliableAt = message.reliableAt;
+      ctx.latestReliableAt = reliableAt;
       ctx.sourceTab = tabId;
     }
     return transition(ctx, { type: "observation", kind: message.kind }, message);
@@ -330,7 +338,8 @@
     const spec = contextKey(sender.tab);
     const ctx = contextFor(sender.tab);
     await ensureContext(ctx);
-    if ((ctx.nativeLeaseDeadline !== null && Date.now() >= ctx.nativeLeaseDeadline) || Date.now() < ctx.state.updatedAt) await transition(ctx, { type: "tick" });
+    if ((ctx.nativeLeaseDeadline !== null && Date.now() >= ctx.nativeLeaseDeadline) ||
+        Date.now() < ctx.state.updatedAt || Date.now() < ctx.latestReliableAt) await transition(ctx, { type: "tick" });
     const nativeId = sender.documentId;
     const latestNative = committed.get(tabId);
     if (nativeId && latestNative && nativeId !== latestNative) return null;
@@ -354,6 +363,21 @@
     switch (message.type) {
       case "antiscroll:observation": return observe(ctx, tabId, document, message);
       case "antiscroll:sync": return transition(ctx, { type: "tick" });
+      case "antiscroll:start-send": {
+        if (!eligibleTab(sender, message, document)) return null;
+        await transition(ctx, { type: "tick" });
+        if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return null;
+        invalidateChallenge(tabId);
+        return transition(ctx, { type: "start-send" });
+      }
+      case "antiscroll:message-sent": {
+        // A send confirmed by the original document may settle after the
+        // user switches tabs. Still reject retired documents and stale reports.
+        if (!Number.isSafeInteger(message.sequence) || message.sequence < document.sequence ||
+            !/^\/direct\/t\/[A-Za-z0-9_-]+\/?$/.test(new URL(sender.url).pathname)) return null;
+        if (!ctx.storageHealthy) return null;
+        return transition(ctx, { type: "message-sent" });
+      }
       case "antiscroll:pagehide":
         if (Number.isSafeInteger(message.sequence) && message.sequence >= document.sequence) await forget(tabId, message.sequence);
         return null;
@@ -385,7 +409,8 @@
   }
 
   const requestTypes = new Set(["antiscroll:hello", "antiscroll:observation", "antiscroll:sync", "antiscroll:pagehide",
-    "antiscroll:challenge-start", "antiscroll:challenge-cancel", "antiscroll:challenge-submit"]);
+    "antiscroll:challenge-start", "antiscroll:challenge-cancel", "antiscroll:challenge-submit",
+    "antiscroll:start-send", "antiscroll:message-sent"]);
   browser.runtime.onMessage.addListener((message, sender) => {
     if (!requestTypes.has(message?.type) || !validSender(message, sender)) return;
     return enqueue(() => handle(message, sender));
@@ -416,6 +441,12 @@
   browser.tabs.onUpdated.addListener((tabId, change) => {
     const document = documents.get(tabId);
     if (!document || !(change.status === "loading" || (change.url && !isInstagram(change.url)))) return;
+    // A same-document history update can carry status "loading" when it
+    // happens before the initial load finishes. Do not retire the registered
+    // native document on an Instagram URL update that still has its commit.
+    // Actual replacement is handled by pagehide/onCommitted; a loading event
+    // without an exposed Instagram URL still invalidates an off-site source.
+    if (change.url && isInstagram(change.url) && document.nativeId && committed.get(tabId) === document.nativeId) return;
     enqueue(async () => { if (documents.get(tabId) === document) await forget(tabId, document.sequence); }).catch(() => {});
   });
   browser.webNavigation.onCommitted.addListener(details => {

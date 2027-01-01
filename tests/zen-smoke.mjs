@@ -19,6 +19,8 @@ const mediaObserverPath = path.join(profileRoot, 'media-observer');
 const slowBodyMs = 1200;
 const reducedMotion = process.env.ANTISCROLL_REDUCED_MOTION !== '0';
 const globeOnly = process.env.ANTISCROLL_GLOBE_ONLY === '1';
+const globe1440p = process.env.ANTISCROLL_GLOBE_1440P === '1';
+const canvasFallback = process.env.ANTISCROLL_CANVAS_FALLBACK === '1';
 const particleCanvas = "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.particle-globe-layer')";
 let browserProcess;
 let socket;
@@ -291,6 +293,7 @@ async function waitForValue(context, expression, predicate, message, timeoutMs =
 async function readAuthorization(context) {
   const value = await evaluate(context, `JSON.stringify({
     path: location.pathname,
+    now: Date.now(),
     visible: document.documentElement?.getAttribute('data-antiscroll-visible') === 'true',
     bodyVisibility: document.body && getComputedStyle(document.body).visibility,
     bodyInert: document.body?.hasAttribute('inert') ?? false,
@@ -301,6 +304,7 @@ async function readAuthorization(context) {
     tabContext: document.documentElement?.getAttribute('data-smoke-tab-context')
       ? JSON.parse(document.documentElement.getAttribute('data-smoke-tab-context')) : null,
     draft: document.getElementById('draft')?.value ?? null,
+    gateHeading: document.getElementById('antiscroll-gate')?.shadowRoot?.getElementById('gate-heading')?.textContent ?? null,
     gateStatus: document.getElementById('antiscroll-gate')?.shadowRoot?.getElementById('gate-status')?.textContent ?? null,
   })`);
   return JSON.parse(value);
@@ -348,6 +352,24 @@ async function typeText(context, text) {
 const gateShadow = "document.getElementById('antiscroll-gate').shadowRoot";
 const challengeInput = `${gateShadow}.getElementById('antiscroll-typing-input')`;
 
+// Static geometry must be measured after finite entrances, while the globe
+// heartbeat and lava continue running. Never wait for those infinite effects.
+async function waitForEntrances(context) {
+  await waitForValue(context, `(() => {
+    const shadow = ${gateShadow};
+    const names = new Set(['gate-enter', 'gate-action-enter', 'gate-backdrop-in', 'challenge-enter']);
+    return !Array.from(shadow.querySelectorAll('.brand, .gate-intro, .gate-actions, .glow-viewport, .antiscroll-challenge, .challenge-details > *'))
+      .some(element => element.getAnimations().some(animation => names.has(animation.animationName) &&
+        (animation.pending || animation.playState === 'running')));
+  })()`, Boolean, 'gate and challenge entrances did not settle', 2_000);
+  const wrappers = JSON.parse(await evaluate(context, `JSON.stringify(Array.from(${gateShadow}.querySelectorAll(
+    '.gate-actions, .antiscroll-challenge:not([hidden]):not(.challenge-active), .challenge-details:not([hidden]) > .challenge-actions'),
+    element => ({ opacity: getComputedStyle(element).opacity,
+      retained: element.getAnimations().some(animation => ['gate-action-enter', 'challenge-enter'].includes(animation.animationName)) })))`));
+  assert.ok(wrappers.every(wrapper => wrapper.opacity === '1' && !wrapper.retained),
+    'finished action entrances must release their animation layers');
+}
+
 async function readTape(context) {
   return JSON.parse(await evaluate(context, `(() => {
     const shadow = ${gateShadow};
@@ -371,6 +393,7 @@ async function readTape(context) {
 }
 
 async function assertTape(context, expectedText) {
+  await waitForEntrances(context);
   await waitForValue(context, `(() => {
     const shadow = ${gateShadow};
     const viewport = shadow.querySelector('.challenge-prompt')?.getBoundingClientRect();
@@ -422,10 +445,8 @@ async function assertTapeMotion(context) {
   const samples = JSON.parse(raw);
   const first = samples[0], last = samples.at(-1);
   assert.ok(Math.abs(last - first) > 1, 'typing should move the track');
-  if (!reducedMotion) {
-    assert.ok(samples.some(value => value > Math.min(first, last) + .2 && value < Math.max(first, last) - .2),
-      `typing should interpolate the track transform: ${JSON.stringify(samples)}`);
-  }
+  assert.ok(samples.some(value => value > Math.min(first, last) + .2 && value < Math.max(first, last) - .2),
+    `typing should interpolate the track transform: ${JSON.stringify(samples)}`);
   assert.equal(await evaluate(context, `${gateShadow}.querySelector('.challenge-keyboard').dataset.pressed`), 'x',
     'keyboard must show the pressed lowercase key during a trusted keydown');
   assert.equal(await evaluate(context, `${gateShadow}.querySelector('.challenge-keyboard').dataset.wrong`), 'true',
@@ -480,6 +501,8 @@ async function readGateLayout(context) {
     const glow = shadow.querySelector('.cursor-glow');
     const rect = glow.getBoundingClientRect();
     const dialogRect = dialog.getBoundingClientRect();
+    const lava = shadow.querySelector('.lava-field').getBoundingClientRect();
+    const liquid = shadow.querySelector('.lava-liquid').getBoundingClientRect();
     const brand = shadow.querySelector('.brand').getBoundingClientRect();
     const panel = shadow.querySelector('section').getBoundingClientRect();
     const heading = shadow.querySelector('h1').getBoundingClientRect();
@@ -488,6 +511,8 @@ async function readGateLayout(context) {
       scrollWidth: dialog.scrollWidth, clientWidth: dialog.clientWidth,
       scrollHeight: dialog.scrollHeight, clientHeight: dialog.clientHeight,
       dialog: { x: dialogRect.x, y: dialogRect.y, width: dialogRect.width, height: dialogRect.height },
+      lava: { x: lava.x, y: lava.y, width: lava.width, height: lava.height },
+      liquid: { x: liquid.x, y: liquid.y, right: liquid.right, bottom: liquid.bottom },
       brand: { x: brand.x, y: brand.y, bottom: brand.bottom, right: brand.right },
       panelTop: panel.top,
       headingLeft: heading.left,
@@ -499,7 +524,221 @@ async function readGateLayout(context) {
   })()`));
 }
 
+async function assertButtonGlass(tab, expectedCount) {
+  const buttons = JSON.parse(await evaluate(tab, `JSON.stringify(Array.from(${gateShadow}.querySelectorAll('button'), button => {
+    const style = getComputedStyle(button);
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d');
+    context.fillStyle = style.backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    return { label: button.textContent, disabled: button.disabled, tint: style.backgroundColor,
+      alpha: context.getImageData(0, 0, 1, 1).data[3], image: style.backgroundImage,
+      shadow: style.boxShadow, filter: style.getPropertyValue('backdrop-filter'),
+      supportsFilter: CSS.supports('backdrop-filter', 'blur(8px) saturate(1.2)'),
+      transition: style.transitionProperty, duration: style.transitionDuration,
+      radius: style.borderTopLeftRadius, shape: style.getPropertyValue('corner-shape') };
+  }))`));
+  assert.ok(buttons.length >= expectedCount, 'pause-screen buttons must be present');
+  for (const button of buttons) {
+    assert.ok(parseFloat(button.radius) > 10 && ['squircle', 'superellipse(2)'].includes(button.shape),
+      `${button.label} must have squircle corners`);
+    assert.ok(button.alpha > 0 && button.alpha < 255, `${button.label} must have a translucent tint`);
+    assert.match(button.image, /linear-gradient/, `${button.label} must have a glass highlight`);
+    assert.match(button.shadow, /inset/, `${button.label} must have an inset shadow`);
+    if (button.supportsFilter) {
+      assert.match(button.filter, /blur\(8px\).*saturate\((?:1\.2|120%)\)/, `${button.label} must filter its backdrop`);
+    }
+    if (!reducedMotion) {
+      assert.match(button.transition, /background-color/, `${button.label} must transition its tint`);
+      assert.match(button.transition, /border-color/, `${button.label} must transition its border`);
+      assert.ok(button.duration.split(',').every(value => Math.abs(parseFloat(value) - .18) < .001),
+        `${button.label} must use a short transition`);
+    }
+  }
+  if (expectedCount >= 5) {
+    const primary = buttons.find(button => button.label === 'Leave Instagram');
+    const secondary = buttons.find(button => button.label === 'Continue anyway');
+    const disabled = buttons.find(button => button.label === 'Start browsing');
+    assert.ok(primary && secondary && disabled?.disabled, 'primary, secondary and disabled controls must exist');
+    assert.notEqual(primary.tint, secondary.tint, 'primary and secondary tints must differ');
+    assert.notEqual(disabled.tint, primary.tint, 'disabled primary must have a distinct tint');
+  }
+}
+
+// Check the rim at viewport corners with trusted mouse input. Paired actions
+// occupy opposite corners of the highlight field on both axes.
+async function assertButtonRim(context, name) {
+  await waitForEntrances(context);
+  const viewport = JSON.parse(await evaluate(context, 'JSON.stringify({ width: innerWidth, height: innerHeight })'));
+  const readRims = `(() => {
+    const shadow = ${gateShadow};
+    return JSON.stringify(Array.from(shadow.querySelectorAll('button')).filter(button => button.getClientRects().length).map(button => {
+      const style = getComputedStyle(button);
+      const rim = getComputedStyle(button, '::after');
+      const box = button.getBoundingClientRect();
+      // Resolve percentages and calc() using a fixed-size, non-interactive probe.
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:fixed;left:0;top:0;width:100px;height:100px;visibility:hidden;pointer-events:none;contain:strict';
+      const point = document.createElement('div');
+      point.style.cssText = 'position:absolute;left:var(--rim-x);top:var(--rim-y)';
+      probe.style.setProperty('--rim-x', style.getPropertyValue('--rim-x'));
+      probe.style.setProperty('--rim-y', style.getPropertyValue('--rim-y'));
+      probe.append(point);
+      shadow.append(probe);
+      const position = getComputedStyle(point);
+      const result = { label: button.textContent, x: parseFloat(position.left), y: parseFloat(position.top),
+        image: rim.backgroundImage, pointer: rim.pointerEvents, content: rim.content,
+        mask: rim.maskImage, composite: rim.maskComposite, transition: rim.transitionDuration,
+        animation: rim.animationName,
+        box: [box.x, box.y, box.width, box.height] };
+      probe.remove();
+      return result;
+    }));
+  })()`;
+  const read = async () => JSON.parse(await evaluate(context, readRims));
+  const corners = [
+    { x: 1, y: 1, label: 'top-left' },
+    { x: viewport.width - 2, y: 1, label: 'top-right' },
+    { x: viewport.width - 2, y: viewport.height - 2, label: 'bottom-right' },
+    { x: 1, y: viewport.height - 2, label: 'bottom-left' },
+  ];
+  let originalBoxes, previousImages;
+  for (const corner of corners) {
+    await command('input.performActions', { context, actions: [{ type: 'pointer', id: 'smoke-mouse',
+      parameters: { pointerType: 'mouse' }, actions: [
+        { type: 'pointerMove', x: corner.x, y: corner.y, origin: 'viewport', duration: 0 },
+      ] }] });
+    await waitForValue(context, `(() => {
+      const dialog = ${gateShadow}.querySelector('dialog');
+      return Math.abs(parseFloat(dialog.style.getPropertyValue('--page-x')) - ${100 * corner.x / viewport.width}) < .1
+        && Math.abs(parseFloat(dialog.style.getPropertyValue('--page-y')) - ${100 * corner.y / viewport.height}) < .1;
+    })()`, Boolean, `${name} did not update the rim at ${corner.label}`);
+    const rims = await read();
+    assert.ok(rims.length >= 2, `${name} needs visible glass buttons`);
+    const leftLabel = name === 'gate' ? 'Leave Instagram' : 'Start browsing';
+    const rightLabel = name === 'gate' ? 'Continue anyway' : 'Cancel';
+    const leftRim = rims.find(rim => rim.label === leftLabel);
+    const rightRim = rims.find(rim => rim.label === rightLabel);
+    assert.ok(leftRim && rightRim, `${name} needs both paired actions`);
+    assert.ok(Math.abs(leftRim.x + rightRim.x - 100) < 2
+      && Math.abs(leftRim.y + rightRim.y - 100) < 2,
+    `${name} paired highlights must oppose each other on both axes`);
+    if (name === 'challenge') {
+      assert.ok(rims.some(rim => rim.label === 'Leave Instagram'), 'challenge needs its standalone leave action');
+    }
+    const boxes = rims.map(rim => rim.box);
+    if (!originalBoxes) originalBoxes = boxes;
+    for (const [index, rim] of rims.entries()) {
+      assert.match(rim.image, /radial-gradient/, `${rim.label} must draw a rim highlight`);
+      assert.equal(rim.pointer, 'none', `${rim.label} rim must not intercept input`);
+      assert.notEqual(rim.content, 'none', `${rim.label} rim must be rendered`);
+      assert.match(rim.mask, /linear-gradient/, `${rim.label} rim must have a mask`);
+      assert.match(rim.composite, /exclude/, `${rim.label} rim must mask its center`);
+      assert.ok(rim.transition.split(',').every(value => parseFloat(value) === 0)
+        && rim.animation === 'none', `${rim.label} rim must track directly without interpolation`);
+      if (previousImages) assert.notEqual(rim.image, previousImages[index],
+        `${rim.label} must redraw its highlight when the cursor moves`);
+      const left = rim.label === leftLabel;
+      const cursorX = corner.x / viewport.width * 100;
+      const cursorY = corner.y / viewport.height * 100;
+      const expectedX = left ? cursorX : 100 - cursorX;
+      const expectedY = left ? cursorY : 100 - cursorY;
+      assert.ok(Math.abs(rim.x - expectedX) < 2 && Math.abs(rim.y - expectedY) < 2,
+        `${name} ${rim.label} at ${corner.label} must mirror the cursor: ${JSON.stringify(rim)}`);
+      assert.ok(rim.box.every((value, axis) => Math.abs(value - originalBoxes[index][axis]) < .5),
+        `${rim.label} rim must preserve button geometry`);
+    }
+    previousImages = rims.map(rim => rim.image);
+    if (process.env.ANTISCROLL_VIEWPORT_PREVIEWS === '1' && ['top-left', 'bottom-right'].includes(corner.label)) {
+      await captureViewport(context, `${name}-rim-${corner.label}`);
+    }
+  }
+}
+
+// CSS animation names remain available after a one-shot entrance finishes.
+// Check the live animations separately when reopening the gate below.
+async function readGateMotion(context) {
+  return JSON.parse(await evaluate(context, `(() => {
+    const shadow = ${gateShadow};
+    const describe = selector => {
+      const element = shadow.querySelector(selector);
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return { name: style.animationName, duration: style.animationDuration,
+        transition: style.transitionDuration, pointerEvents: style.pointerEvents };
+    };
+    return JSON.stringify({ backdrop: describe('.glow-viewport'),
+      brand: describe('.brand'), intro: describe('.gate-intro'),
+      actions: describe('.gate-actions'), globe: describe('.particle-globe-layer'),
+      button: describe('.gate-actions button'), challenge: describe('.challenge-active') });
+  })()`));
+}
+
+function assertGateMotion(motion) {
+  for (const [part, name] of [['backdrop', 'gate-backdrop-in'],
+    ['brand', 'gate-enter'], ['intro', 'gate-enter'],
+    ['actions', 'gate-action-enter'], ['globe', 'gate-heartbeat']]) {
+    assert.ok(motion[part], `${part} must exist`);
+    assert.equal(motion[part].name, reducedMotion ? 'none' : name,
+      `${part} must respect the motion preference`);
+    if (!reducedMotion && part === 'globe') {
+      assert.equal(motion[part].duration, '1s', 'globe heartbeat must have a one-second cycle');
+    }
+  }
+  if (!reducedMotion) {
+    assert.ok(motion.button.transition.split(',').some(value => parseFloat(value) > 0),
+      'buttons must transition smoothly');
+  }
+  assert.equal(motion.globe.pointerEvents, 'none', 'globe must not intercept controls');
+}
+
+async function assertButtonMotion(context) {
+  await waitForEntrances(context);
+  const button = `${gateShadow}.querySelector('.gate-actions button')`;
+  const point = JSON.parse(await evaluate(context, `(() => {
+    const rect = ${button}.getBoundingClientRect();
+    return JSON.stringify({ x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) });
+  })()`));
+  const pointer = actions => command('input.performActions', { context, actions: [{
+    type: 'pointer', id: 'smoke-mouse', parameters: { pointerType: 'mouse' }, actions,
+  }] });
+  const state = `(() => { const button = ${button}; const style = getComputedStyle(button);
+    const { x, y, width, height } = button.getBoundingClientRect();
+    return JSON.stringify({ hover: button.matches(':hover'), active: button.matches(':active'),
+      x, y, width, height, tint: style.backgroundColor, border: style.borderTopColor,
+      transform: style.transform, translate: style.translate }); })()`;
+  await pointer([{ type: 'pointerMove', x: 1, y: 1, origin: 'viewport', duration: 0 }]);
+  await delay(250); // Let any previous hover tint finish before taking the baseline.
+  const rest = JSON.parse(await evaluate(context, state));
+  const assertFixed = current => {
+    for (const property of ['x', 'y', 'width', 'height']) {
+      assert.ok(Math.abs(current[property] - rest[property]) < .5, `button ${property} must remain fixed`);
+    }
+    assert.equal(current.transform, rest.transform, 'button transform must remain fixed');
+    assert.equal(current.translate, rest.translate, 'button translation must remain fixed');
+  };
+  await pointer([{ type: 'pointerMove', ...point, origin: 'viewport', duration: 0 }]);
+  await waitForValue(context, state, value => JSON.parse(value).hover, 'button did not receive hover');
+  await delay(250);
+  const hover = JSON.parse(await evaluate(context, state));
+  assert.ok(hover.tint !== rest.tint && hover.border !== rest.border, 'button hover must change tint and border');
+  assertFixed(hover);
+  try {
+    await pointer([{ type: 'pointerDown', button: 0 }]);
+    await waitForValue(context, state, value => JSON.parse(value).active, 'button did not receive press');
+    await delay(250);
+    const active = JSON.parse(await evaluate(context, state));
+    assert.ok(active.tint !== hover.tint && active.border !== hover.border, 'button press must change tint and border');
+    assertFixed(active);
+  } finally {
+    // Release outside the button so the test does not navigate away.
+    await pointer([{ type: 'pointerMove', x: 1, y: 1, origin: 'viewport', duration: 0 }, { type: 'pointerUp', button: 0 }]);
+  }
+}
+
 async function assertGateLayout(context, viewport, { challenge = false, centered = false } = {}) {
+  await waitForEntrances(context);
   await waitForValue(context, `Boolean(${gateShadow}.querySelector('.particle-globe-layer')?.width > 1)`, Boolean,
     'projected globe did not remain available');
   const layout = await readGateLayout(context);
@@ -514,6 +753,12 @@ async function assertGateLayout(context, viewport, { challenge = false, centered
   assert.ok(Math.abs(layout.dialog.x) <= 1 && Math.abs(layout.dialog.y) <= 1 &&
     Math.abs(layout.dialog.width - viewport.width) <= 1 && Math.abs(layout.dialog.height - viewport.height) <= 1,
   `${label}: dialog does not fill viewport ${JSON.stringify(layout.dialog)}`);
+  assert.ok(Math.abs(layout.lava.x) <= 1 && Math.abs(layout.lava.y) <= 1 &&
+    Math.abs(layout.lava.width - viewport.width) <= 1 && Math.abs(layout.lava.height - viewport.height) <= 1,
+  `${label}: lava field does not fill viewport ${JSON.stringify(layout.lava)}`);
+  assert.ok(layout.liquid.x <= 1 && layout.liquid.y <= 1 &&
+    layout.liquid.right >= viewport.width - 1 && layout.liquid.bottom >= viewport.height - 1,
+  `${label}: liquid SVG does not cover the viewport ${JSON.stringify(layout.liquid)}`);
   assert.ok(layout.globe.width > 0 && layout.globe.width <= Math.min(viewport.width, viewport.height) + 1 &&
     Math.abs(layout.globe.width - layout.globe.height) <= 1, `${label}: globe size ${JSON.stringify(layout.globe)}`);
   assert.ok(layout.globe.x >= -1 && layout.globe.x <= viewport.width + 1 &&
@@ -531,6 +776,7 @@ async function assertGateLayout(context, viewport, { challenge = false, centered
 }
 
 async function assertReachable(context, expression, label) {
+  await waitForEntrances(context);
   const result = JSON.parse(await evaluate(context, `(() => {
     const shadow = ${gateShadow};
     const target = ${expression};
@@ -631,12 +877,12 @@ async function waitForFixture(context, predicate, message, timeoutMs = 5_000) {
 try {
   await mkdir(tempRoot, { recursive: true });
   await mkdir(profilePath, { recursive: true });
-  // Run again with ANTISCROLL_REDUCED_MOTION=0 to check the normal-motion path.
+  // Run again with ANTISCROLL_REDUCED_MOTION=0 to verify the other browser preference.
   const optionsScheme = process.env.ANTISCROLL_OPTIONS_COLOR_SCHEME;
   const optionsForcedColors = process.env.ANTISCROLL_OPTIONS_FORCED_COLORS === '1';
   const optionsOnly = optionsForcedColors || process.env.ANTISCROLL_OPTIONS_ONLY === '1';
   assert.ok(!optionsScheme || ['light', 'dark'].includes(optionsScheme), 'options color scheme must be light or dark');
-  await writeFile(path.join(profilePath, 'user.js'), `user_pref("ui.prefersReducedMotion", ${reducedMotion ? 1 : 0});\nuser_pref("privacy.reduceTimerPrecision", false);\n${optionsScheme ? `user_pref("layout.css.prefers-color-scheme.content-override", ${optionsScheme === 'dark' ? 0 : 1});\n` : ''}${optionsForcedColors ? 'user_pref("browser.display.document_color_use", 2);\n' : ''}`);
+  await writeFile(path.join(profilePath, 'user.js'), `user_pref("ui.prefersReducedMotion", ${reducedMotion ? 1 : 0});\nuser_pref("privacy.reduceTimerPrecision", false);\n${optionsScheme ? `user_pref("layout.css.prefers-color-scheme.content-override", ${optionsScheme === 'dark' ? 0 : 1});\n` : ''}${optionsForcedColors ? 'user_pref("browser.display.document_color_use", 2);\n' : ''}${canvasFallback ? 'user_pref("webgl.disabled", true);\n' : ''}`);
   await mkdir(fixtureExtensionPath, { recursive: true });
 
   function graphPayload(lastActivity) {
@@ -725,11 +971,14 @@ try {
       });
       return;
     }
-    if (['/', '/bootstrap', '/direct/inbox/', '/direct/t/smoke-thread/', '/explore/', '/reels/', '/p/example/'].includes(url.pathname)) {
+    if (['/', '/bootstrap', '/direct/inbox/', '/direct/t/smoke-thread/', '/direct/t/shared-reel-thread/', '/explore/', '/reels/', '/p/example/'].includes(url.pathname)) {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       response.write('<!doctype html><html><head><title>Instagram synthetic authorization fixture</title></head>');
       setTimeout(() => {
-        const threadMarkup = url.pathname === '/direct/t/smoke-thread/' ? `<article role="article" aria-labelledby="shared-message-label" tabindex="0"><span id="shared-message-label">Shared post in this conversation</span><a id="shared-media" href="/p/example/">Open shared post</a></article>` : '';
+        const sharedReelThread = url.pathname === '/direct/t/shared-reel-thread/';
+        const previewImage = '<img alt="Shared Reel" width="96" height="54" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">';
+        const threadMarkup = url.pathname === '/direct/t/smoke-thread/' ? `<article role="article" aria-labelledby="shared-message-label" tabindex="0"><span id="shared-message-label">Shared post in this conversation</span><a id="shared-media" href="/p/example/">Open shared post</a></article>` : sharedReelThread ? `<article role="article" aria-labelledby="shared-reel-label" tabindex="0"><span id="shared-reel-label">Reel sent in a read conversation</span><button id="shared-reel-preview" type="button">${previewImage}</button></article>` : '';
+        const composerMarkup = url.pathname === '/direct/t/smoke-thread/' ? '<div id="outgoing-rows"></div><div><textarea id="smoke-composer" aria-label="Message"></textarea><button id="smoke-send">Send</button></div>' : '';
         const inboxMarkup = url.pathname === '/direct/inbox/' ? `<a id="smoke-conversation" href="/direct/t/smoke-thread/">Open unread conversation</a>` : '';
         const inboxScript = url.pathname === '/direct/inbox/' ? `document.addEventListener('click', event => {
           const link = event.target.closest('#smoke-conversation');
@@ -754,11 +1003,54 @@ try {
           });
           const bytes = Array.from(new Uint8Array(await response.arrayBuffer()));
           document.documentElement.setAttribute('data-smoke-discovery-response', JSON.stringify(bytes));
+        });
+        function sendFixtureMessage() {
+          const composer = document.getElementById('smoke-composer');
+          const text = composer.value;
+          if (!text) return;
+          composer.value = '';
+          const row = document.createElement('article');
+          row.setAttribute('role', 'article');
+          row.setAttribute('tabindex', '0');
+          row.setAttribute('aria-labelledby', 'message-' + performance.now());
+          const span = document.createElement('span');
+          span.textContent = text;
+          row.append(span);
+          row.dataset.messageStatus = 'pending';
+          document.getElementById('outgoing-rows').append(row);
+          setTimeout(() => { row.dataset.messageStatus = composer.dataset.result === 'failed' ? 'failed' : 'sent'; }, 80);
+        }
+        document.getElementById('smoke-send').addEventListener('click', sendFixtureMessage);
+        document.getElementById('smoke-composer').addEventListener('keydown', event => {
+          if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendFixtureMessage(); }
         });` : '';
-        response.end(`<body style="visibility:visible !important;opacity:1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span data-label>Messages</span><span id="messages-badge"></span></a><a href="/explore/">Explore</a></nav><p>Synthetic page</p>${inboxMarkup}${threadMarkup}</main><script>
+        const previewScript = sharedReelThread ? `document.addEventListener('click', event => {
+          if (event.target.closest('#next-unrelated-reel')) {
+            history.pushState({}, '', '/reel/unrelated-fixture/');
+            return;
+          }
+          if (!event.target.closest('#shared-reel-preview')) return;
+          document.documentElement.setAttribute('data-smoke-reel-click-trusted', String(event.isTrusted));
+          setTimeout(() => {
+            // Native shared Reels were observed opening an individual post URL
+            // before the semantic viewer appeared. Model that sequence here.
+            history.pushState({}, '', '/p/shared-reel-fixture/');
+            setTimeout(() => {
+              const root = document.documentElement;
+              root.setAttribute('data-smoke-preview-route-covered', String(root.getAttribute('data-antiscroll-visible') !== 'true'));
+              const viewer = document.createElement('section');
+              viewer.setAttribute('role', 'dialog');
+              viewer.setAttribute('aria-modal', 'true');
+              viewer.innerHTML = ${JSON.stringify(previewImage + '<button id="next-unrelated-reel">Next Reel</button>')};
+              document.body.append(viewer);
+            }, 30);
+          }, 22);
+        });` : '';
+        response.end(`<body style="visibility:visible !important;opacity:1 !important"><main><label>Draft <input id="draft" value="saved locally"></label><nav><a id="messages" href="/direct/inbox/"><span data-label>Messages</span><span id="messages-badge">${sharedReelThread ? '1' : ''}</span></a><a href="/explore/">Explore</a></nav><p>Synthetic page</p>${inboxMarkup}${threadMarkup}${composerMarkup}</main><script>
           requestAnimationFrame(() => document.documentElement.setAttribute('data-smoke-first-frame', JSON.stringify({bodyVisibility:getComputedStyle(document.body).visibility,bodyOpacity:getComputedStyle(document.body).opacity,gatePresent:Boolean(document.querySelector('#antiscroll-gate'))})));
           ${threadScript}
           ${inboxScript}
+          ${previewScript}
         </script></body></html>`);
       }, url.pathname === '/' ? slowBodyMs : 0);
       return;
@@ -907,7 +1199,8 @@ try {
         if (active[i] !== idle[i] || active[i + 1] !== idle[i + 1] ||
             active[i + 2] !== idle[i + 2] || active[i + 3] !== idle[i + 3]) changedPixels++;
       }
-      document.documentElement.setAttribute('data-smoke-globe-inspection', JSON.stringify({ changedPixels, activePixels }));
+      document.documentElement.setAttribute('data-smoke-globe-inspection', JSON.stringify({ changedPixels, activePixels,
+        peakStroke: Math.max(...Array.from(weights, Math.abs)) }));
     };
   });
   globalThis.requestAnimationFrame = callback => nativeFrame(timestamp => {
@@ -1144,32 +1437,152 @@ try {
   assert.equal(hydratedState.firstFrame.gatePresent, true);
   assert.equal(hydratedState.firstFrame.pageVisible, false);
   assert.equal(hydratedState.activeElement, 'antiscroll-gate');
-  assert.equal(hydratedState.gateHeading, 'Instagram is paused.');
+  assert.equal(hydratedState.gateHeading, 'Checking DMs…');
   assert.equal(hydratedState.leaveLabel, 'Leave Instagram');
   assert.equal(hydratedState.gateDisplay, 'grid');
   console.log(`PASS first body: body inert and hidden (${bodyObservedMs} ms from navigate command; ${slowBodyMs} ms server delay)`);
+
+  const dragHeading = JSON.parse(await evaluate(context, `(() => {
+    const heading = ${gateShadow}.querySelector('h1');
+    const range = document.createRange();
+    range.selectNodeContents(heading);
+    const rect = range.getClientRects()[0];
+    document.getSelection()?.removeAllRanges();
+    return JSON.stringify({ startX: Math.round(rect.left + 2), endX: Math.round(rect.right - 2),
+      y: Math.round(rect.top + rect.height / 2), selection: getComputedStyle(heading.closest('dialog')).userSelect });
+  })()`));
+  assert.equal(dragHeading.selection, 'none');
+  await command('input.performActions', { context, actions: [{ type: 'pointer', id: 'smoke-mouse',
+    parameters: { pointerType: 'mouse' }, actions: [
+      { type: 'pointerMove', x: dragHeading.startX, y: dragHeading.y, origin: 'viewport', duration: 0 },
+      { type: 'pointerDown', button: 0 },
+      { type: 'pointerMove', x: dragHeading.endX, y: dragHeading.y, origin: 'viewport', duration: 80 },
+      { type: 'pointerUp', button: 0 },
+    ],
+  }] });
+  assert.equal(await evaluate(context, 'document.getSelection()?.toString() ?? ""'), '', 'dragging the pause heading must not select it');
 
   const theme = JSON.parse(await evaluate(context, `(() => {
     const host = document.getElementById('antiscroll-gate');
     const shadow = host.shadowRoot;
     const dialog = shadow.querySelector('dialog');
     const glow = shadow.querySelector('.cursor-glow');
+    const viewport = glow.parentElement;
+    const lava = shadow.querySelector('.lava-field');
+    const liquid = lava.querySelector('svg.lava-liquid');
+    const plasma = liquid.querySelector('g.lava-plasma');
+    const goo = liquid.querySelector('defs filter#antiscroll-lava-goo');
+    const [blur, threshold, blend, soften] = goo.children;
+    const matrix = threshold.getAttribute('values').trim().split(/[\\s,]+/).map(Number);
+    const stacking = element => Number(getComputedStyle(element).zIndex);
+    const groups = Array.from(plasma.querySelectorAll('g.lava-cluster'), cluster => ({
+      animated: getComputedStyle(cluster).animationName === 'lava-travel' && getComputedStyle(cluster).animationPlayState === 'running',
+      blobs: Array.from(cluster.querySelectorAll('ellipse.lava-blob'), blob => {
+        const style = getComputedStyle(blob);
+        const bounds = blob.getBBox();
+        return { painted: style.fill !== 'none' && parseFloat(style.fillOpacity) > 0,
+          animated: style.animationName !== 'none' && style.animationPlayState === 'running',
+          sized: bounds.width > 0 && bounds.height > 0,
+          positioned: ['cx', 'cy'].every(property => Number.isFinite(parseFloat(blob.getAttribute(property)))),
+          main: blob.classList.contains('lava-main'), satellite: blob.classList.contains('lava-satellite'),
+          pointerEvents: style.pointerEvents };
+      })
+    }));
     return JSON.stringify({ root: getComputedStyle(document.documentElement).backgroundColor,
       dialog: getComputedStyle(dialog).backgroundColor,
       accent: getComputedStyle(dialog).getPropertyValue('--accent').trim(),
       brandColor: getComputedStyle(shadow.querySelector('.brand')).color,
       gradient: getComputedStyle(glow).backgroundImage,
-      hitTesting: getComputedStyle(glow.parentElement).pointerEvents,
+      hitTesting: getComputedStyle(viewport).pointerEvents,
+      lavaDecorative: viewport.getAttribute('aria-hidden') === 'true' && getComputedStyle(lava).pointerEvents === 'none',
+      lavaBehindContent: stacking(lava) < stacking(glow) && stacking(viewport) < stacking(shadow.querySelector('section')),
+      lavaBackground: getComputedStyle(lava).backgroundColor,
+      lavaColors: Array.from(liquid.querySelectorAll('radialGradient stop'), stop => getComputedStyle(stop).stopColor),
+      goo: { primitives: Array.from(goo.children, primitive => primitive.localName),
+        units: goo.getAttribute('filterUnits'), layerCount: liquid.querySelectorAll('g.lava-plasma').length,
+        reference: plasma.getAttribute('filter'), activeFilter: getComputedStyle(plasma).filter,
+        staticLayer: getComputedStyle(plasma).animationName === 'none',
+        deviation: Number(blur.getAttribute('stdDeviation')), finalDeviation: Number(soften.getAttribute('stdDeviation')),
+        alphaGain: matrix[18], alphaOffset: matrix[19],
+        connected: (!threshold.hasAttribute('in') || threshold.getAttribute('in') === blur.getAttribute('result')) &&
+          (!blend.hasAttribute('in') || [blend.getAttribute('in'), blend.getAttribute('in2')].includes(threshold.getAttribute('result'))) &&
+          (!soften.hasAttribute('in') || soften.getAttribute('in') === blend.getAttribute('result')) },
+      groups,
       reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches });
   })()`));
   assert.equal(theme.root, 'rgb(0, 0, 0)');
   assert.equal(theme.dialog, 'rgb(0, 0, 0)');
   assert.equal(theme.accent, '#f0d3c9');
   assert.equal(theme.brandColor, 'rgb(185, 170, 166)');
+  await assertButtonGlass(context, 2);
   assert.match(theme.gradient, /radial-gradient/);
   assert.equal(theme.hitTesting, 'none');
+  assert.equal(theme.lavaDecorative, true, 'lava field must be decorative and non-interactive');
+  assert.equal(theme.lavaBehindContent, true, 'lava field must sit behind the particle globe and controls');
+  assert.equal(theme.lavaBackground, 'rgb(0, 0, 0)');
+  assert.deepEqual(theme.lavaColors, ['rgb(68, 68, 68)', 'rgb(136, 136, 136)', 'rgb(255, 255, 255)'],
+    'lava gradient must use neutral gray and white');
+  assert.deepEqual(theme.goo.primitives, ['feGaussianBlur', 'feColorMatrix', 'feBlend', 'feGaussianBlur'],
+    'goo filter must blur, threshold, blend, and soften the silhouette');
+  assert.equal(theme.goo.units, 'userSpaceOnUse', 'goo filter must use a stable viewport-relative region');
+  assert.ok(theme.goo.layerCount === 1 && theme.goo.reference === 'url(#antiscroll-lava-goo)' &&
+    /antiscroll-lava-goo/.test(theme.goo.activeFilter) && theme.goo.staticLayer,
+    'a single stationary layer must use the active goo filter');
+  assert.ok(theme.goo.deviation > 0 && theme.goo.finalDeviation > 0 &&
+    theme.goo.alphaGain > 1 && theme.goo.alphaOffset < 0 && theme.goo.connected,
+    'goo filter must connect the positive blurs, sharp alpha threshold and blend');
+  function assertLavaCounts(groups) {
+    assert.ok(groups.length >= 2 && groups.length <= 4, 'lava field must contain 2–4 clusters');
+    for (const blobs of groups) {
+      const mains = blobs.filter(blob => blob.main).length;
+      const satellites = blobs.filter(blob => blob.satellite).length;
+      assert.ok(mains === 1 && satellites >= 1 && satellites <= 2 &&
+        blobs.every(blob => blob.main !== blob.satellite), 'each lava cluster must contain one main ellipse with 1–2 satellites');
+    }
+  }
+  assertLavaCounts(theme.groups.map(group => group.blobs));
+  assert.ok(theme.groups.every(group => group.animated), 'each lava cluster must have an active travel animation');
+  assert.ok(theme.groups.flatMap(group => group.blobs).every(blob => blob.painted && blob.animated && blob.sized && blob.positioned && blob.pointerEvents === 'none'),
+    'lava blobs must paint and animate without intercepting input');
   assert.equal(theme.reducedMotion, reducedMotion, 'fixture motion preference');
+  await waitForValue(context, `Boolean(${gateShadow}.querySelector('.particle-globe-layer'))`, Boolean,
+    'globe canvas did not mount for motion checks');
+  assertGateMotion(await readGateMotion(context));
+  await assertButtonMotion(context);
+  const lavaMotion = ['--anchor-x', '--anchor-y',
+    '--rise-x', '--rise-y', '--drift-x', '--drift-y', '--return-x', '--return-y', '--angle', '--duration', '--delay'];
+  const readLavaParameters = () => evaluate(context, `JSON.stringify(Array.from(${gateShadow}.querySelectorAll('.lava-cluster'),
+    cluster => ({ motion: Object.fromEntries(${JSON.stringify(lavaMotion)}.map(property => [property, cluster.style.getPropertyValue(property)])),
+      blobs: Array.from(cluster.querySelectorAll('.lava-blob'), blob => ({ geometry: Object.fromEntries(${JSON.stringify([...lavaMotion, '--blob-width', '--blob-height'])}.map(property => [property, blob.style.getPropertyValue(property)])),
+        main: blob.classList.contains('lava-main'), satellite: blob.classList.contains('lava-satellite'),
+        center: ['cx', 'cy'].map(property => blob.getAttribute(property)) })) })))`);
+  function assertLavaMotion(motion) {
+    assert.ok(Object.values(motion).every(value => Number.isFinite(parseFloat(value))), 'lava parameters must be valid numeric CSS values');
+    const duration = parseFloat(motion['--duration']);
+    const delay = parseFloat(motion['--delay']);
+    assert.ok(duration > 0 && delay <= 0 && delay >= -duration, 'lava animation phase must be within its cycle');
+  }
+  function assertLavaParameters(signature) {
+    const parameters = JSON.parse(signature);
+    assertLavaCounts(parameters.map(group => group.blobs));
+    for (const group of parameters) {
+      assertLavaMotion(group.motion);
+      for (const { geometry: blob, center } of group.blobs) {
+        assertLavaMotion(blob);
+        assert.ok(center.every(value => Number.isFinite(parseFloat(value))), 'lava ellipses must have numeric centers');
+        assert.ok(parseFloat(blob['--blob-width']) > 0 && parseFloat(blob['--blob-height']) > 0, 'lava blobs must have positive dimensions');
+      }
+    }
+  }
+  const initialLavaParameters = await readLavaParameters();
+  assertLavaParameters(initialLavaParameters);
   await command('browsingContext.activate', { context });
+  const lavaTransforms = `JSON.stringify(['.lava-cluster', '.lava-satellite'].map(selector => getComputedStyle(${gateShadow}.querySelector(selector)).transform))`;
+  const initialLavaTransforms = JSON.parse(await evaluate(context, lavaTransforms));
+  await waitForValue(context, lavaTransforms, value => JSON.parse(value).every((transform, i) => transform !== initialLavaTransforms[i]),
+    'lava cluster travel and satellite drift did not advance');
+  console.log('PASS lava field: decorative background animates behind the globe and foreground');
+  if (globe1440p) await setViewport(context, { width: 2560, height: 1440 });
   await waitForValue(context, `Boolean(${particleCanvas}?.width > 1)`, Boolean, 'projected globe did not initialize');
   const canvasSize = JSON.parse(await evaluate(context, `JSON.stringify({
     width: ${particleCanvas}.width, height: ${particleCanvas}.height,
@@ -1204,18 +1617,18 @@ try {
     const dy = state.y - state.height / 2;
     return state.pointer?.trusted && dx < 0 && dy < 0 && Math.hypot(dx, dy) <= 37;
   }, 'cursor glow did not lean toward the real pointer');
-  // Normal motion keeps drawing after the pointer settles. Give the headless
+  // The globe keeps drawing after the pointer settles. Give the headless
   // compositor time to deliver frames before collecting CPU samples.
-  if (!reducedMotion) await delay(2000);
+  await delay(2000);
   const timings = JSON.parse(await evaluate(context, `(() => {
     document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-timing', { detail: 'stop' }));
     return document.documentElement.getAttribute('data-smoke-globe-timings');
   })()`));
-  assert.ok(timings.length >= (reducedMotion ? 1 : 6), 'animation callback samples were captured');
+  assert.ok(timings.length >= 6, 'animation callback samples were captured');
   timings.sort((a, b) => a - b);
   const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
   console.log(`PASS projected globe: ${canvasSize.width}px canvas, bounded real cursor motion and ${timings.length} animation callback samples (p95 ${p95.toFixed(3)} ms, max ${timings.at(-1).toFixed(3)} ms CPU)`);
-  if (!reducedMotion) {
+  {
     const cadence = JSON.parse(await evaluate(context, "document.documentElement.getAttribute('data-smoke-globe-cadence')"));
     assert.ok(cadence.drawTimes.length >= 6, 'globe submits repeated rotation draws');
     assert.ok(cadence.drawTimes.length <= cadence.callbackTimes.length, 'at most one draw per animation callback');
@@ -1255,6 +1668,7 @@ try {
     // Inspect real WebGL output at a fixed pose. Readback runs separately from
     // the performance samples and is confined to the disposable fixture.
     const webgl = await evaluate(context, `Boolean(${particleCanvas}.getContext('webgl'))`);
+    if (canvasFallback) assert.equal(webgl, false, 'forced Canvas fallback must be used');
     if (webgl) {
       await delay(800);
       const captureImages = process.env.ANTISCROLL_GLOBE_DISPLACEMENT_PREVIEW === '1';
@@ -1273,6 +1687,18 @@ try {
           await writeFile(imagePath, Buffer.from(images[index].split(',')[1], 'base64'));
           console.log(`Captured fixture preview: ${imagePath}`);
         }
+      }
+      if (globe1440p) {
+        await pointerActions([move(viewport.x - 60, viewport.y)]);
+        await delay(800);
+        await evaluate(context, `document.documentElement.removeAttribute('data-smoke-globe-inspection');
+          document.dispatchEvent(new CustomEvent('antiscroll-smoke-globe-inspect')); true`);
+        await pointerActions([move(viewport.x + 60, viewport.y, 1200)]);
+        const slow = JSON.parse(await waitForValue(context,
+          "document.documentElement.getAttribute('data-smoke-globe-inspection')", value => typeof value === 'string' && value.length > 0,
+          'slow pointer motion did not reach the WebGL renderer'));
+        assert.ok(slow.changedPixels > 0 && slow.peakStroke < 0.3, 'slow motion should cause gentle visible displacement');
+        console.log(`PASS slow globe sweep: peak stroke ${slow.peakStroke.toFixed(3)}, ${slow.changedPixels} changed pixels`);
       }
     } else {
       console.log('GLOBE WebGL readback skipped: browser selected the 2D fallback');
@@ -1296,6 +1722,11 @@ try {
     await reportTiming('REPEATED FLICKS');
     const trustedFlicks = Number(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('dialog').dataset.smokeFlickCount"));
     assert.ok(trustedFlicks >= 10, `expected repeated trusted pointer movement, got ${trustedFlicks}`);
+    if (globe1440p && process.env.ANTISCROLL_VIEWPORT_PREVIEWS === '1') {
+      await pointerActions([move(viewport.x, viewport.y)]);
+      await delay(850);
+      await captureViewport(context, `globe-1440p-${webgl ? 'webgl' : 'canvas'}`);
+    }
   }
 
   if (!globeOnly) {
@@ -1364,16 +1795,40 @@ try {
   const revealedState = await waitForFixture(context, state => state.gateCovered === 'false', 'gate did not reveal');
   assert.equal(revealedState.bodyInert, false);
   assert.equal(await evaluate(context, "document.querySelector('#antiscroll-gate').shadowRoot.querySelector('.cursor-glow').style.transform"), '', 'revealing Instagram resets the glow');
+  assert.equal(await evaluate(context, `Array.from(${gateShadow}.querySelectorAll('.lava-blob, .lava-cluster')).every(element => element.getAnimations().length === 0)`),
+    true, 'revealing Instagram must stop lava animations');
+  assert.equal(await evaluate(context, `Array.from(${gateShadow}.querySelectorAll('.brand, .gate-intro, .gate-actions, .particle-globe-layer'))
+    .every(element => element.getAnimations().length === 0)`), true, 'revealing must stop foreground motion');
   assert.equal(revealedState.bodyVisibility, 'visible');
   assert.equal(revealedState.draft, 'saved locally');
   console.log('PASS reveal: page unfrozen and draft preserved');
 
-  await evaluate(context, `document.getElementById('draft').value = 'edited draft'; document.getElementById('draft').focus(); document.dispatchEvent(new CustomEvent('antiscroll-smoke-command', { detail: 'cover' })); true`);
+  const reopenedMotion = JSON.parse(await evaluate(context, `(() => {
+    document.getElementById('draft').value = 'edited draft';
+    document.getElementById('draft').focus();
+    const cover = () => document.dispatchEvent(new CustomEvent('antiscroll-smoke-command', { detail: 'cover' }));
+    cover();
+    const shadow = ${gateShadow};
+    const foreground = Array.from(shadow.querySelectorAll('.brand, .gate-intro, .gate-actions'));
+    const before = foreground.map(element => element.getAnimations());
+    const status = shadow.getElementById('gate-status');
+    status.textContent = 'Changed status';
+    cover();
+    const after = foreground.map(element => element.getAnimations());
+    return JSON.stringify({ counts: before.map(animations => animations.length),
+      preserved: before.every((animations, index) => animations.length === after[index].length &&
+        animations.every((animation, position) => animation === after[index][position])) });
+  })()`));
+  if (!reducedMotion) {
+    assert.ok(reopenedMotion.counts.every(count => count > 0), 'reopening must start foreground entrances');
+  }
+  assert.equal(reopenedMotion.preserved, true, 'status changes must not restart foreground entrances');
   const coveredAgain = await waitForFixture(context, state => state.gateCovered === 'true', 'gate did not cover after reveal');
   assert.equal(coveredAgain.bodyInert, true);
   assert.equal(coveredAgain.bodyVisibility, 'hidden');
   assert.equal(coveredAgain.draft, 'edited draft');
   assert.equal(coveredAgain.activeElement, 'antiscroll-gate');
+  assert.equal(await readLavaParameters(), initialLavaParameters, 'revealing and covering the same document must retain its lava parameters');
   console.log('PASS cover: page hidden, focus returned to gate, draft retained');
 
   await evaluate(context, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-command', { detail: 'reveal' })); true`);
@@ -1428,6 +1883,9 @@ try {
   await command('browsingContext.reload', { context, wait: 'none' });
   const afterReload = await waitForFixture(context, state => state.gateDirectChild && state.hasBody && state.bodyInert, 'gate did not remount covered on reload');
   assert.equal(afterReload.gateVisible, null);
+  const reloadedLavaParameters = await readLavaParameters();
+  assertLavaParameters(reloadedLavaParameters);
+  assert.notEqual(reloadedLavaParameters, initialLavaParameters, 'a fresh document must generate a new lava arrangement and motion');
   console.log('PASS reload: gate remounted in covered state');
 
   await command('browsingContext.navigate', {
@@ -1659,6 +2117,7 @@ try {
   assert.equal(afterNotificationOnly.stored.dmMode, 'BLOCKED', 'generic notification count must not grant DM grace or unread access');
   assert.equal(afterNotificationOnly.stored.dmDeadline, null);
   assert.equal(afterNotificationOnly.stored.fullDeadline, null, 'generic notification count must not grant FULL access');
+  assert.equal(afterNotificationOnly.gateHeading, 'Instagram is paused.', 'a resolved blocked decision must show the pause state');
   await evaluate(primary, "document.title = 'Instagram'; true");
   await waitForFixture(primary, state => state.signal?.titleCount === null && state.signal.kind === 'unknown',
     'title did not return to the empty-badge unknown state before the legitimate badge control');
@@ -1680,8 +2139,22 @@ try {
   await command('browsingContext.activate', { context: primary });
   await navigateTo(primary, '/direct/inbox/');
   await waitForAuthorization(primary, state => state.path === '/direct/inbox/' && state.stored?.dmMode === 'BLOCKED', 'blocked inbox fixture did not load');
+  const inactiveChallengeMotion = await waitForValue(primary, `(() => {
+    const challenge = ${gateShadow}.querySelector('.antiscroll-challenge');
+    return challenge && !challenge.hidden && !challenge.classList.contains('challenge-active')
+      ? getComputedStyle(challenge).animationName : null;
+  })()`, value => typeof value === 'string', 'inactive challenge did not become available');
+  assert.equal(inactiveChallengeMotion, reducedMotion ? 'none' : 'gate-action-enter',
+    'inactive challenge entrance must respect the motion preference');
   await evaluate(primary, `(() => {
     const root = document.documentElement;
+    const heading = ${gateShadow}.getElementById('gate-heading');
+    const progressObserver = new MutationObserver(() => {
+      if (heading.textContent !== 'Unread DMs found.') return;
+      root.setAttribute('data-smoke-found-status', 'true');
+      progressObserver.disconnect();
+    });
+    progressObserver.observe(heading, { childList: true, characterData: true, subtree: true });
     const started = performance.now();
     const observer = new MutationObserver(() => {
       if (root.getAttribute('data-antiscroll-visible') !== 'true') return;
@@ -1693,9 +2166,34 @@ try {
     return true;
   })()`);
   await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_UNREAD', 'reliable positive did not grant DM access');
+  assert.equal(await evaluate(primary, "document.documentElement.getAttribute('data-smoke-found-status')"), 'true',
+    'positive evidence should update the covered gate before the authorization reveals messages');
   assert.notEqual((await readAuthorization(isolated)).stored.dmMode, 'DM_UNREAD', 'positive unread leaked into another cookie store');
   const reliableToRevealMs = Number(await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-reveal-ms')", value => value !== null, 'synthetic badge-to-reveal timing was not observed'));
   assert.ok(Number.isFinite(reliableToRevealMs) && reliableToRevealMs >= 0);
+
+  await navigateTo(primary, '/direct/t/shared-reel-thread/');
+  await waitForAuthorization(primary, state => state.path === '/direct/t/shared-reel-thread/' && state.visible && state.stored?.dmMode === 'DM_UNREAD',
+    'read conversation with a shared Reel was not accessible during unread DM access');
+  await clickElement(primary, "document.querySelector('#shared-reel-preview img')");
+  const openedReel = await waitForAuthorization(primary, state => state.path === '/p/shared-reel-fixture/' && state.visible && !state.bodyInert && state.stored?.dmMode === 'DM_UNREAD',
+    'trusted anchorless Reel preview in a DM did not open its native viewer');
+  assert.equal(openedReel.stored.dmDeadline, null, 'opening the shared Reel must preserve unread access');
+  assert.equal(await evaluate(primary, "document.documentElement.getAttribute('data-smoke-reel-click-trusted')"), 'true');
+  assert.equal(await evaluate(primary, "document.documentElement.getAttribute('data-smoke-preview-route-covered')"), 'true',
+    'media must stay covered while waiting for the new viewer');
+  await clickElement(primary, "document.querySelector('#next-unrelated-reel')");
+  await waitForAuthorization(primary, state => state.path === '/direct/t/shared-reel-thread/' && state.visible && state.stored?.dmMode === 'DM_UNREAD',
+    'advancing to an unrelated Reel did not return to the conversation');
+  await evaluate(primary, "history.pushState({},'', '/p/shared-reel-fixture/'); true");
+  await waitForAuthorization(primary, state => state.path === '/p/shared-reel-fixture/' && !state.visible && state.bodyInert,
+    'reopening the old media route without a fresh DM preview click must stay covered');
+  console.log('PASS unread shared Reel: trusted anchorless media preview opened, unrelated next Reel returned to the thread, and a stale media route stayed gated');
+
+  await navigateTo(primary, '/direct/inbox/');
+  await evaluate(primary, "document.querySelector('#messages-badge').textContent='1'; true");
+  await waitForAuthorization(primary, state => state.path === '/direct/inbox/' && state.visible && state.stored?.dmMode === 'DM_UNREAD',
+    'unread access did not recover for the last-read control');
   await evaluate(primary, "document.getElementById('draft').value = 'unsubmitted draft'; true");
   await clickElement(primary, "document.querySelector('#smoke-conversation')");
   const grace = await waitForAuthorization(primary, state => state.path === '/direct/t/smoke-thread/' && state.visible && state.stored?.dmMode === 'DM_GRACE', 'opening the last unread conversation did not start grace');
@@ -1715,11 +2213,28 @@ try {
   assert.equal((await readAuthorization(primary)).stored.dmDeadline, grace.stored.dmDeadline, 'title changes must not restart grace');
   console.log(`PASS reliable positive and last-unread grace; synthetic DOM mutation to observed reveal took ${reliableToRevealMs.toFixed(2)} ms (${reliableToRevealMs <= 20 ? 'within' : 'above'} 20 ms target, excluding BiDi polling)`);
 
+  // Use the real thread fixture's composer with a fresh, initialized badge.
+  // An outgoing row must renew known-zero grace without creating a send grant.
+  await navigateTo(primary, '/direct/t/smoke-thread/');
+  await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_GRACE', 'thread did not inherit grace');
+  await evaluate(primary, "document.getElementById('messages-badge').textContent='1'; true");
+  await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_UNREAD', 'new unread evidence did not suspend grace');
+  await evaluate(primary, "document.getElementById('messages-badge').remove(); true");
+  const beforeGraceSend = await waitForAuthorization(primary, state => state.visible && state.stored?.dmMode === 'DM_GRACE', 'reading new unread evidence did not resume grace');
+  await clickElement(primary, "document.getElementById('smoke-composer')");
+  await typeText(primary, 'grace message');
+  await typeText(primary, '\uE007');
+  const renewedGrace = await waitForAuthorization(primary, state => state.stored?.dmDeadline > beforeGraceSend.stored.dmDeadline, 'confirmed outgoing message did not renew known-zero grace');
+  assert.equal(renewedGrace.stored.sendDeadline, null, 'grace renewal cannot create an explicit send grant');
+  await waitForAuthorization(secondary, state => state.stored?.dmDeadline === renewedGrace.stored.dmDeadline, 'outgoing grace renewal did not propagate across tabs');
+  console.log('PASS outgoing grace renewal: settled synthetic text send reset the shared known-zero deadline');
+
   await evaluate(primary, "history.pushState({},'', '/explore/'); true");
   await waitForAuthorization(primary, state => state.path === '/explore/' && !state.visible, 'grace exposed Explore');
   const continueControl = gateControl('Continue anyway');
   const startControl = gateControl('Start browsing');
   await waitForValue(primary, `(() => { const control = ${continueControl}; return Boolean(control && control.getClientRects().length); })()`, Boolean, 'override button did not appear');
+  await assertButtonGlass(primary, 5);
   const originalViewport = JSON.parse(await evaluate(primary, 'JSON.stringify({ width: innerWidth, height: innerHeight })'));
   // Exercise split-tab dimensions on the actual gate in the disposable profile.
   // The initial resize precedes pointer motion, so the CSS-centered globe can be checked.
@@ -1738,6 +2253,8 @@ try {
     await assertReachable(primary, continueControl, 'Continue anyway');
     await assertPointerFollows(primary, viewport);
   }
+  await setViewport(primary, viewports[0]);
+  await assertButtonRim(primary, 'gate');
   // Change only the isolated fixture's settings, then keep a real typed draft across resizes.
   async function fixtureWordCount(count) {
     await evaluate(primary, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-word-count', { detail: ${count} })); true`);
@@ -1750,6 +2267,13 @@ try {
   await clickElement(primary, continueControl);
   const longPrompt = await waitForValue(primary, `${gateShadow}.getElementById('antiscroll-typing-prompt')?.textContent`,
     value => typeof value === 'string' && value.split(' ').length === 100, '100-word prompt did not appear');
+  const challengeMotion = JSON.parse(await evaluate(primary, `JSON.stringify(
+    ['.challenge-timer', '.challenge-stats', '.challenge-prompt', '.challenge-keyboard', '.challenge-actions']
+      .map(selector => { const element = ${gateShadow}.querySelector(selector);
+        return element && getComputedStyle(element).animationName; }))`));
+  assert.deepEqual(challengeMotion, Array(5).fill(reducedMotion ? 'none' : 'challenge-enter'),
+    'challenge entrance must respect the motion preference');
+  await assertButtonRim(primary, 'challenge');
   await waitForValue(primary, "Array.from(document.fonts).some(face => face.family === 'AntiScroll Montserrat' && face.status === 'loaded')",
     Boolean, 'bundled Montserrat did not load in the isolated extension');
   await clickElement(primary, challengeInput);
@@ -1845,13 +2369,20 @@ try {
       prompt: rect(shadow.querySelector('.challenge-prompt')),
       promptBackground: getComputedStyle(shadow.querySelector('.challenge-prompt')).backgroundColor,
       bandWidth: parseFloat(band.width), bandPointer: band.pointerEvents,
-      blur: band.backdropFilter, mask: band.maskImage, viewport: innerWidth });
+      blur: band.backdropFilter, edgeBlur: band.filter, mask: band.maskImage,
+      background: band.backgroundColor, top: parseFloat(band.top), viewport: innerWidth });
   })()`).then(JSON.parse);
   const beforeWarning = await challengeGeometry();
   assert.equal(beforeWarning.promptBackground, 'rgba(0, 0, 0, 0)');
   assert.ok(beforeWarning.bandWidth >= beforeWarning.viewport - 1);
   assert.equal(beforeWarning.bandPointer, 'none');
-  if (beforeWarning.blur !== 'none') assert.match(beforeWarning.mask, /linear-gradient/);
+  assert.equal(beforeWarning.edgeBlur, 'blur(10px)');
+  assert.ok(beforeWarning.top <= -32, 'typing backdrop should extend well beyond the details');
+  if (beforeWarning.blur !== 'none') {
+    assert.match(beforeWarning.mask, /linear-gradient/);
+    assert.equal(beforeWarning.background, 'rgba(0, 0, 0, 0.8)');
+    assert.equal(beforeWarning.blur, 'blur(16px)');
+  }
   await typeText(primary, '\uE004'); // WebDriver Tab
   await waitForValue(primary, `Boolean(${gateShadow}.querySelector('.challenge-warning.warning-visible'))`, Boolean,
     'leaving the input should show the focus warning');
@@ -1880,6 +2411,21 @@ try {
   assert.equal(await evaluate(primary, "document.getElementById('antiscroll-gate').shadowRoot.activeElement.value"), 'x', 'late native dialog lost partially typed challenge text');
   await evaluate(primary, "document.getElementById('challenge-native-modal').close(); document.getElementById('challenge-native-modal').remove(); true");
   await typeText(primary, '\uE003'); // WebDriver Backspace key
+  const incorrectAndExtra = (prompt[0] === 'x' ? 'z' : 'x') + prompt.slice(1) + 'x';
+  await typeText(primary, incorrectAndExtra);
+  assert.equal(await evaluate(primary, `getComputedStyle(${gateShadow}.querySelector('.challenge-error')).color`), 'rgb(189, 65, 65)');
+  assert.equal(await evaluate(primary, `getComputedStyle(${gateShadow}.querySelector('.challenge-extra')).color`), 'rgb(136, 52, 52)');
+  await typeText(primary, '\uE012'); // Left arrow moves the caret onto the extra character.
+  assert.equal(await evaluate(primary, `getComputedStyle(${gateShadow}.querySelector('.challenge-extra.challenge-current')).color`), 'rgb(136, 52, 52)');
+  assert.equal(await evaluate(primary, `getComputedStyle(${challengeInput}).userSelect`), 'text');
+  await command('input.performActions', { context: primary, actions: [{ type: 'key', id: 'smoke-keyboard', actions: [
+    { type: 'keyDown', value: '\uE009' }, { type: 'keyDown', value: 'a' },
+    { type: 'keyUp', value: 'a' }, { type: 'keyUp', value: '\uE009' },
+  ] }] });
+  assert.equal(await evaluate(primary, `${challengeInput}.selectionStart`), 0);
+  assert.equal(await evaluate(primary, `${challengeInput}.selectionEnd`), incorrectAndExtra.length);
+  await typeText(primary, '\uE003');
+  assert.equal(await evaluate(primary, `${challengeInput}.value`), '', 'native keyboard selection and correction remain available');
   await typeText(primary, prompt);
   const typedValue = await evaluate(primary, "document.querySelector('#antiscroll-gate').shadowRoot.getElementById('antiscroll-typing-input').value");
   assert.equal(typedValue, prompt);
@@ -1922,6 +2468,56 @@ try {
   await waitForAuthorization(secondary, state => state.stored?.fullDeadline === null && !state.visible && state.bodyInert, 'full expiry did not cover Reels');
   await command('browser.removeUserContext', { userContext });
   console.log('PASS full expiry: forbidden active routes in both tabs covered without refreshing');
+
+  await command('browsingContext.activate', { context: primary });
+  await navigateTo(primary, '/');
+  await waitForAuthorization(primary, state => state.path === '/' && !state.visible && state.stored?.dmMode === 'BLOCKED', 'manual send option needs a paused home page');
+  const messageControl = gateControl('I want to send a message');
+  await waitForValue(primary, `Boolean(${messageControl}?.getClientRects().length)`, Boolean, 'manual send action must be visible');
+  const startedAt = Date.now();
+  await clickElement(primary, messageControl);
+  const sendGrant = await waitForAuthorization(primary, state => state.path === '/direct/inbox/' && state.visible && Number.isSafeInteger(state.stored?.sendDeadline), 'manual send action did not open the inbox');
+  assert.ok(sendGrant.stored.sendDeadline >= startedAt + 300_000 && sendGrant.stored.sendDeadline <= sendGrant.now + 300_000);
+  assert.equal(sendGrant.stored.fullDeadline, null);
+  await navigateTo(secondary, '/direct/inbox/');
+  await waitForAuthorization(secondary, state => state.visible && state.stored?.sendDeadline === sendGrant.stored.sendDeadline, 'same-store inbox must share the manual deadline');
+  await evaluate(secondary, "history.pushState({},'', '/'); true");
+  await waitForAuthorization(secondary, state => !state.visible && state.path === '/' && state.stored?.sendDeadline === sendGrant.stored.sendDeadline, 'manual DM access must not reveal the feed');
+  await command('browsingContext.activate', { context: secondary });
+  await clickElement(secondary, messageControl);
+  await waitForAuthorization(secondary, state => state.visible && state.path === '/direct/inbox/' && state.stored?.sendDeadline === sendGrant.stored.sendDeadline, 'returning to the inbox must preserve the active manual deadline');
+  await command('browsingContext.activate', { context: primary });
+  await navigateTo(primary, '/direct/t/smoke-thread/');
+  await waitForAuthorization(primary, state => state.visible && state.stored?.sendDeadline === sendGrant.stored.sendDeadline, 'conversation must share manual access');
+  await waitForValue(primary, "document.querySelector('[role=timer]')?.getAttribute('aria-label') || ''", value => value.startsWith('Messages,'), 'manual send timer is missing');
+  await clickElement(primary, "document.getElementById('smoke-composer')");
+  await typeText(primary, 'test draft');
+  await delay(1200);
+  assert.equal((await readAuthorization(primary)).stored.sendDeadline, sendGrant.stored.sendDeadline, 'typing by itself must not renew');
+  await evaluate(primary, "document.getElementById('smoke-composer').dataset.result='failed'; true");
+  await clickElement(primary, "document.getElementById('smoke-send')");
+  await delay(1300);
+  assert.equal((await readAuthorization(primary)).stored.sendDeadline, sendGrant.stored.sendDeadline, 'failed send must not renew');
+  await evaluate(primary, "delete document.getElementById('smoke-composer').dataset.result; true");
+  await clickElement(primary, "document.getElementById('smoke-composer')");
+  await typeText(primary, 'test message');
+  await typeText(primary, '\uE007');
+  const renewed = await waitForAuthorization(primary, state => state.stored?.sendDeadline > sendGrant.stored.sendDeadline, 'successful outgoing message did not renew manual access');
+  assert.ok(renewed.stored.sendDeadline >= renewed.now + 298_000 && renewed.stored.sendDeadline <= renewed.now + 300_000);
+  await evaluate(primary, "history.pushState({},'', '/direct/t/other-fixture/'); true");
+  await waitForAuthorization(primary, state => state.visible && state.path === '/direct/t/other-fixture/', 'manual access did not follow conversation SPA navigation');
+  await clickElement(primary, "document.getElementById('smoke-composer')");
+  await typeText(primary, 'test clicked message');
+  await clickElement(primary, "document.getElementById('smoke-send')");
+  const clickedRenewal = await waitForAuthorization(primary, state => state.stored?.sendDeadline > renewed.stored.sendDeadline, 'trusted Send button did not renew the deadline after SPA navigation');
+  await waitForAuthorization(secondary, state => state.stored?.sendDeadline === clickedRenewal.stored.sendDeadline, 'manual renewal did not propagate across tabs');
+  await evaluate(primary, "history.pushState({},'', '/direct/t/smoke-thread/'); true");
+  await waitForAuthorization(primary, state => state.visible && state.path === '/direct/t/smoke-thread/', 'manual access did not return to original conversation');
+  await command('browsingContext.reload', { context: primary, wait: 'complete' });
+  await waitForAuthorization(primary, state => state.visible && state.stored?.sendDeadline === clickedRenewal.stored.sendDeadline, 'reload restarted manual access');
+  await evaluate(primary, "history.pushState({},'', '/explore/'); true");
+  await waitForAuthorization(primary, state => state.path === '/explore/' && !state.visible && state.bodyInert, 'manual send access revealed Explore');
+  console.log('PASS manual send: trusted pause action, five-minute shared DMs only, draft and failed-send negative controls, successful send renewal, reload and route restriction');
   }
   }
 } catch (error) {

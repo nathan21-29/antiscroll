@@ -8,21 +8,9 @@
       vertical-align: middle;
       margin: 0 0 0 .5rem;
     }
+    .challenge-send { margin-left: .5rem; }
     .antiscroll-challenge[hidden], .antiscroll-challenge [hidden] { display: none !important; }
     .antiscroll-challenge p { margin: 0; }
-    .antiscroll-challenge .challenge-primary {
-      background: var(--accent); color: #000; border-color: transparent; font-weight: 600;
-    }
-    .antiscroll-challenge .challenge-primary:hover:not(:disabled) {
-      background: #f8e3dd; border-color: transparent;
-    }
-    .antiscroll-challenge .challenge-continue {
-      background: transparent; border-color: transparent; color: var(--muted);
-    }
-    .antiscroll-challenge .challenge-continue:hover:not(:disabled) {
-      background: #252120; border-color: transparent; color: var(--accent);
-    }
-    .antiscroll-challenge button:disabled { cursor: default; opacity: .55; }
     .antiscroll-challenge .challenge-timer {
       color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 600;
     }
@@ -39,19 +27,23 @@
     }
     .antiscroll-challenge .challenge-details::before {
       content: ""; position: absolute; z-index: 0; pointer-events: none;
-      top: -1.5rem; bottom: -1.5rem; left: 50%; width: 100vw;
+      top: -3rem; bottom: -3rem; left: 50%; width: 100vw;
       transform: translateX(-50%);
-      background: linear-gradient(to bottom, transparent, rgb(0 0 0 / 80%) 24%,
-        rgb(0 0 0 / 80%) 76%, transparent);
+      background: linear-gradient(to bottom, transparent, rgb(0 0 0 / 12%) 12%,
+        rgb(0 0 0 / 48%) 25%, rgb(0 0 0 / 80%) 40%, rgb(0 0 0 / 80%) 60%,
+        rgb(0 0 0 / 48%) 75%, rgb(0 0 0 / 12%) 88%, transparent);
+      filter: blur(10px);
     }
     .antiscroll-challenge .challenge-details > * {
       position: relative; z-index: 1;
     }
     @supports (backdrop-filter: blur(1px)) {
       .antiscroll-challenge .challenge-details::before {
-        background: rgb(0 0 0 / 48%);
-        backdrop-filter: blur(14px);
-        mask-image: linear-gradient(to bottom, transparent, #000 24%, #000 76%, transparent);
+        background: rgb(0 0 0 / 80%);
+        backdrop-filter: blur(16px);
+        mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 15%) 12%,
+          rgb(0 0 0 / 60%) 25%, #000 40%, #000 60%,
+          rgb(0 0 0 / 60%) 75%, rgb(0 0 0 / 15%) 88%, transparent);
       }
     }
     .antiscroll-challenge .challenge-prompt {
@@ -68,10 +60,10 @@
       will-change: transform;
     }
     .antiscroll-challenge .challenge-track > span { position: relative; }
-    .antiscroll-challenge .challenge-current:not(.challenge-correct):not(.challenge-error) { color: #f0d3c9; }
+    .antiscroll-challenge .challenge-current:not(.challenge-correct):not(.challenge-error):not(.challenge-extra) { color: #f0d3c9; }
     .antiscroll-challenge .challenge-correct { color: #fff; }
-    .antiscroll-challenge .challenge-error { color: #ff9186; }
-    .antiscroll-challenge .challenge-extra { color: #ff9186; }
+    .antiscroll-challenge .challenge-error { color: #bd4141; }
+    .antiscroll-challenge .challenge-extra { color: #883434; }
     .antiscroll-challenge .challenge-track > .challenge-extra-text { position: static; display: flex; }
     .antiscroll-challenge .challenge-caret {
       position: absolute; z-index: 1; left: 50%; bottom: .12em; width: .58em; height: .07em;
@@ -80,6 +72,7 @@
     .antiscroll-challenge .challenge-input {
       position: absolute; inset: 0; z-index: 2; box-sizing: border-box;
       width: 100%; height: 100%; opacity: 0; cursor: text;
+      user-select: text;
       font-size: 16px;
     }
     .antiscroll-challenge .challenge-input:read-only { cursor: default; }
@@ -129,8 +122,24 @@
       position: absolute; clip-path: inset(50%); width: 1px; height: 1px;
       overflow: hidden; white-space: nowrap;
     }
+    .antiscroll-challenge .challenge-details:not([hidden]) > :not(.challenge-sr-only) {
+      animation: challenge-enter .34s cubic-bezier(.2, .75, .2, 1) backwards;
+    }
+    .antiscroll-challenge .challenge-details:not([hidden]) > .challenge-stats,
+    .antiscroll-challenge .challenge-details:not([hidden]) > .challenge-prompt {
+      animation-delay: 35ms;
+    }
+    .antiscroll-challenge .challenge-details:not([hidden]) > .challenge-keyboard,
+    .antiscroll-challenge .challenge-details:not([hidden]) > .challenge-actions {
+      animation-delay: 65ms;
+    }
+    @keyframes challenge-enter {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
     @media (prefers-reduced-motion: reduce) {
-      .antiscroll-challenge .challenge-track { transition: none; }
+      .antiscroll-challenge .challenge-details:not([hidden]) > :not(.challenge-sr-only) { animation: none; }
+      /* Keep the typing tape aligned smoothly with the current character. */
       .antiscroll-challenge .challenge-key.challenge-pressed { animation: none; }
     }
     @media (max-width: 420px) {
@@ -146,6 +155,7 @@
       .antiscroll-challenge .challenge-prompt { --tape-size: clamp(1.5rem, 6.5vw, 3.5rem); }
     }
     @media (max-height: 620px) {
+      .antiscroll-challenge .challenge-details::before { top: -1.5rem; bottom: -1.5rem; }
       .antiscroll-challenge .challenge-prompt { --tape-size: clamp(1.35rem, 6.5vw, 3.5rem); }
       .antiscroll-challenge .challenge-keyboard { gap: .08rem; margin: .25rem 0; }
       .antiscroll-challenge .challenge-key { height: 1.05rem; font-size: .65rem; }
@@ -189,10 +199,12 @@
   }
 
   function validChallenge(value) {
-    return typeof value?.id === "string" && value.id.length > 0
-      && Number.isSafeInteger(value.readyAt) && Number.isSafeInteger(value.wordCount) &&
-      typeof value.prompt === "string" && /^[a-z]+(?: [a-z]+)*$/.test(value.prompt) &&
-      value.prompt.split(" ").length === value.wordCount;
+    return AntiScrollChallenge.isValidChallenge(value);
+  }
+
+  function bulkInsertion(inputType) {
+    return typeof inputType === "string" && (inputType.startsWith("insertFromPaste") ||
+      inputType === "insertFromDrop" || inputType === "insertFromYank" || inputType === "insertReplacementText");
   }
 
   function mount(panel, callbacks) {
@@ -205,6 +217,8 @@
     container.hidden = true;
     const continueButton = button("Continue anyway");
     continueButton.className = "challenge-continue";
+    const sendButton = button("I want to send a message");
+    sendButton.className = "challenge-send";
     const details = element("div", "challenge-details");
     details.hidden = true;
     const timer = element("p", "challenge-timer");
@@ -268,7 +282,7 @@
     const error = element("p", "challenge-feedback");
     error.setAttribute("role", "status");
     error.hidden = true;
-    container.append(continueButton, details, error);
+    container.append(continueButton, sendButton, details, error);
     panel.append(container);
 
     let available = false;
@@ -343,6 +357,8 @@
       container.classList.remove("challenge-active");
       continueButton.disabled = false;
       continueButton.hidden = false;
+      sendButton.disabled = false;
+      sendButton.hidden = false;
       error.hidden = true;
       error.textContent = "";
     }
@@ -483,6 +499,7 @@
       wordEnds.push(challenge.prompt.length);
       container.classList.add("challenge-active");
       continueButton.hidden = true;
+      sendButton.hidden = true;
       details.hidden = false;
       accessiblePrompt.textContent = challenge.prompt;
       const fragment = document.createDocumentFragment();
@@ -505,6 +522,7 @@
       if (!event.isTrusted || !available || busy || current) return;
       busy = true;
       continueButton.disabled = true;
+      sendButton.disabled = true;
       error.hidden = true;
       const attempt = ++generation;
       let challenge;
@@ -519,11 +537,28 @@
       }
       busy = false;
       continueButton.disabled = false;
+      sendButton.disabled = false;
       if (!validChallenge(challenge)) {
         showError("Unable to start the challenge. Try again.");
         return;
       }
       display(challenge);
+    });
+
+    sendButton.addEventListener("click", async event => {
+      if (!event.isTrusted || !available || busy || current) return;
+      busy = true;
+      sendButton.disabled = true;
+      continueButton.disabled = true;
+      error.hidden = true;
+      const attempt = ++generation;
+      let granted = false;
+      try { granted = await callbacks.startSend(); } catch { /* A subsequent click can retry. */ }
+      if (attempt !== generation || !available) return;
+      busy = false;
+      sendButton.disabled = false;
+      continueButton.disabled = false;
+      if (!granted) showError("Unable to open messages. Try again.");
     });
 
     cancelButton.addEventListener("click", event => {
@@ -564,7 +599,7 @@
       if (typingComplete || !event.isTrusted || input.value !== typedText) {
         event.preventDefault();
         input.value = typedText;
-      } else if (event.inputType?.startsWith("insertFromPaste") || event.inputType === "insertFromDrop") {
+      } else if (bulkInsertion(event.inputType)) {
         event.preventDefault();
       }
     });
@@ -616,7 +651,7 @@
       updateCharacters(previous);
     });
     input.addEventListener("input", event => {
-      if (!event.isTrusted || typingComplete) {
+      if (!event.isTrusted || typingComplete || bulkInsertion(event.inputType)) {
         input.value = typedText;
         return;
       }

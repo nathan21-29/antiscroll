@@ -163,6 +163,55 @@ test('initial checking, bounded temporary DM access and expiry are shared across
   assert.equal((await h.hello('unknown', 1, { tabId: 3 })).snapshot.mode, 'BLOCKED');
 });
 
+test('manual message grant renews only through a registered conversation and expires across tabs', async () => {
+  const h = harness();
+  const home = { senderOverrides: { url: 'https://www.instagram.com/' } };
+  const thread = { tabId: 2, senderOverrides: { url: 'https://www.instagram.com/direct/t/test-thread/' } };
+  const isolated = { tabId: 3, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
+  await h.hello('zero', 1, home);
+  await h.hello('unknown', 1, thread);
+  await h.hello('zero', 1, isolated);
+  const grant = (await h.request('start-send', {}, home)).snapshot;
+  assert.equal(grant.mode, 'DM_SEND');
+  assert.equal(grant.deadline, 400_000);
+  assert.equal(grant.fullDeadline, null);
+  assert.equal((await h.status(thread)).deadline, grant.deadline);
+  assert.equal((await h.status(isolated)).mode, 'BLOCKED');
+  await h.advance(130_000);
+  assert.equal((await h.request('start-send', {}, home)).snapshot.deadline, grant.deadline);
+  assert.equal(await h.request('message-sent', {}, home), null);
+  assert.equal((await h.status()).deadline, grant.deadline);
+  const renewed = (await h.request('message-sent', {}, thread)).snapshot;
+  assert.equal(renewed.deadline, 430_000);
+  assert.equal((await h.status(home)).deadline, renewed.deadline);
+  assert.equal(h.alarms.get('antiscroll:deadline:regular%3Afirefox-default'), renewed.deadline);
+  const restarted = harness({ start: 140_000, storage: h.storage });
+  assert.equal((await restarted.hello('unknown', 1, thread)).snapshot.deadline, renewed.deadline);
+  await restarted.advance(renewed.deadline, { fireTimer: true });
+  assert.equal((await restarted.status(thread)).mode, 'BLOCKED');
+  assert.equal((await restarted.request('message-sent', {}, thread)).snapshot.mode, 'BLOCKED');
+  assert.equal((await restarted.hello('unknown', 1, home)).snapshot.mode, 'BLOCKED');
+});
+
+test('confirmed conversation sends renew shared known-zero grace without resurrecting expiry', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  const thread = { tabId: 2, senderOverrides: { url: 'https://www.instagram.com/direct/t/test-thread/' } };
+  await h.hello('positive');
+  await h.hello('unknown', 1, thread);
+  await h.advance(100_100);
+  assert.equal((await h.hello('zero', 2)).snapshot.deadline, 105_100);
+  await h.advance(101_000);
+  assert.equal(await h.request('message-sent'), null, 'only a conversation may report a send');
+  const renewed = (await h.request('message-sent', {}, thread)).snapshot;
+  assert.equal(renewed.mode, 'DM_GRACE');
+  assert.equal(renewed.deadline, 106_000);
+  assert.equal((await h.status()).deadline, 106_000);
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].dmDeadline, 106_000);
+  await h.advance(106_000);
+  assert.equal((await h.request('message-sent', {}, thread)).snapshot.mode, 'BLOCKED');
+  assert.equal((await h.status()).mode, 'BLOCKED');
+});
+
 test('cookie stores isolate unread, grace, full access and deadlines while same-store tabs share state', async () => {
   const h = harness({ storage: { settings: { graceSeconds: 5, waitSeconds: 1, browseSeconds: 5 } } });
   assert.equal((await h.hello('positive')).snapshot.mode, 'DM_UNREAD');
@@ -506,6 +555,49 @@ test('reliable ordering rejects older reports before and after restart, with rol
   assert.equal((await rolledBack.hello('positive', 2)).snapshot.mode, 'DM_UNREAD');
 });
 
+test('future observations cannot poison ordering or keep an unread grant through clock rollback', async () => {
+  const h = harness();
+  assert.equal(await h.request('hello', {
+    kind: 'positive', source: 'badge', count: 1, reliableAt: 200_000,
+  }), null);
+  assert.equal((await h.hello('positive')).snapshot.mode, 'DM_UNREAD');
+  await h.advance(101_000);
+  await h.request('hello', { kind: 'positive', source: 'badge', count: 2, sequence: 2, reliableAt: 101_000 });
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].reliableObservationAt, 101_000);
+
+  // The state itself did not change on the second positive, but its latest
+  // evidence is now in the future. A rollback must close that grant too.
+  await h.advance(100_500);
+  assert.equal((await h.status()).mode, 'BLOCKED');
+  assert.equal(await h.request('hello', {
+    kind: 'positive', source: 'badge', count: 3, sequence: 3, reliableAt: 101_000,
+  }), null);
+  await h.advance(100_600);
+  const fresh = await h.request('hello', {
+    kind: 'positive', source: 'badge', count: 3, sequence: 3, reliableAt: 100_600.5,
+  });
+  assert.equal(fresh.snapshot.mode, 'DM_UNREAD');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].reliableObservationAt, 100_600);
+});
+
+test('independently rounded clocks accept small skew without poisoning later observations', async () => {
+  const h = harness({ storage: { settings: { graceSeconds: 5 } } });
+  assert.equal(await h.request('hello', {
+    kind: 'positive', source: 'badge', count: 1, reliableAt: 100_201,
+  }), null, 'timestamps beyond the skew allowance are rejected');
+  const positive = await h.request('hello', {
+    kind: 'positive', source: 'badge', count: 1, reliableAt: 100_150.5,
+  });
+  assert.equal(positive.snapshot.mode, 'DM_UNREAD');
+  assert.equal(h.storage.authorizationContexts['regular:firefox-default'].reliableObservationAt, 100_000);
+  await h.advance(100_001);
+  const zero = await h.request('hello', {
+    kind: 'zero', source: 'badge', count: 0, sequence: 2, reliableAt: 100_001,
+  });
+  assert.equal(zero.snapshot.mode, 'DM_GRACE');
+  assert.equal(zero.snapshot.deadline, 105_001);
+});
+
 test('a delayed startup positive is ignored past its absolute lease boundary', async () => {
   const h = harness({ start: 104_000 });
   const delayed = await h.request('hello', { kind: 'positive', source: 'graphql', count: 1,
@@ -602,6 +694,27 @@ test('registered source leaving Instagram is invalidated even when off-origin UR
   await h.flush();
   assert.equal((await h.status({ tabId: 2 })).mode, 'TEMP_DM');
   assert.equal(await h.hello('positive', 1), null, 'late handshake for replaced document is retired');
+});
+
+test('loading history updates keep the current committed Instagram document registered', async () => {
+  const h = harness();
+  h.browser.webNavigation.onCommitted.fire({ tabId: 1, frameId: 0, documentId: 'native-1' });
+  await h.flush();
+  await h.hello('positive');
+  await h.hello('unknown', 1, { tabId: 2 });
+
+  // Zen may report this same-document pushState as loading before the original
+  // page has fired load. The native document and its observations stay valid.
+  h.browser.tabs.onUpdated.fire(1, { status: 'loading', url: 'https://www.instagram.com/explore/' });
+  await h.flush();
+  assert.equal((await h.status({ tabId: 2 })).mode, 'DM_UNREAD');
+  assert.equal((await h.hello('positive', 1)).snapshot.mode, 'DM_UNREAD');
+
+  // A new native commit must still retire the previous document.
+  h.browser.webNavigation.onCommitted.fire({ tabId: 1, frameId: 0, documentId: 'native-new' });
+  await h.flush();
+  assert.equal((await h.status({ tabId: 2 })).mode, 'TEMP_DM');
+  assert.equal(await h.hello('positive', 1), null);
 });
 
 test('a failed storage write covers active tabs and retries the same absolute deadline', async () => {

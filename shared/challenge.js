@@ -67,10 +67,19 @@
       typeof input === "string" && input === challenge.prompt;
   }
 
+  function isValidChallenge(challenge) {
+    return typeof challenge?.id === "string" && challenge.id.length > 0 && challenge.id.length <= 128 &&
+      Number.isSafeInteger(challenge.readyAt) && challenge.readyAt >= 0 &&
+      [10, 15, 25, 50, 100].includes(challenge.wordCount) &&
+      typeof challenge.prompt === "string" && challenge.prompt.length <= 2000 &&
+      /^[a-z]+(?: [a-z]+)*$/.test(challenge.prompt) &&
+      challenge.prompt.split(" ").length === challenge.wordCount;
+  }
+
   function isComplete(challenge, input, now) {
-    return Number.isSafeInteger(challenge?.readyAt) && Number.isSafeInteger(now) &&
+    return isValidChallenge(challenge) && Number.isSafeInteger(now) &&
       now >= challenge.readyAt && matchesText(challenge, input);
   }
 
-  globalThis.AntiScrollChallenge = Object.freeze({ createChallenge, matchesText, isComplete });
+  globalThis.AntiScrollChallenge = Object.freeze({ createChallenge, matchesText, isValidChallenge, isComplete });
 })();

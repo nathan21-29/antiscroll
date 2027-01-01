@@ -3,6 +3,7 @@
 
   const version = 1;
   const checkingDurationMs = 3000;
+  const sendDurationMs = 300_000;
   const unreadKinds = new Set(["unknown", "positive", "zero"]);
   const dmModes = new Set(["CHECKING", "BLOCKED", "DM_UNREAD", "DM_GRACE", "TEMP_DM"]);
 
@@ -15,6 +16,7 @@
       dmDeadline: null,
       dmDurationMs: null,
       pendingRead: false,
+      sendDeadline: null,
       fullDeadline: null,
       fullDurationMs: null,
       updatedAt: now,
@@ -48,6 +50,8 @@
         !dmModes.has(value.dmMode) || !time(value.updatedAt) ||
         !optionalTime(value.checkingDeadline) || !optionalTime(value.dmDeadline) ||
         !optionalTime(value.fullDeadline) ||
+        (value.sendDeadline !== undefined && (!optionalTime(value.sendDeadline) ||
+          value.sendDeadline > value.updatedAt + sendDurationMs)) ||
         (value.pendingRead !== undefined && typeof value.pendingRead !== "boolean") ||
         (value.pendingRead === true && value.dmMode !== "TEMP_DM")) return false;
 
@@ -69,6 +73,7 @@
   }
 
   function reconcile(state, now, settings) {
+    if (state.sendDeadline !== null && now >= state.sendDeadline) state.sendDeadline = null;
     if (state.fullDeadline !== null && now >= state.fullDeadline) {
       state.fullDeadline = null;
       state.fullDurationMs = null;
@@ -98,6 +103,7 @@
       dmDurationMs: value.dmDurationMs ?? (value.dmDeadline === null ? null :
         Math.max(value.dmDeadline - now, AntiScrollSettings.normalize(settings).graceSeconds * 1000)),
       pendingRead: value.pendingRead === true,
+      sendDeadline: value.sendDeadline ?? null,
       fullDeadline: value.fullDeadline,
       fullDurationMs: value.fullDurationMs ?? (value.fullDeadline === null ? null :
         Math.max(value.fullDeadline - now, AntiScrollSettings.normalize(settings).browseSeconds * 1000)),
@@ -135,15 +141,23 @@
 
   function transition(previous, event, now, settings = AntiScrollSettings.defaults) {
     if (event?.type === "reset") return create(now);
+    if (event?.type === "clock-rollback") return Object.freeze(blocked(now));
     const state = now < previous.updatedAt ? blocked(now) : { ...previous };
     settings = AntiScrollSettings.normalize(settings);
     reconcile(state, now, settings);
 
     if (event?.type === "observation") {
       applyObservation(state, event.kind, now, settings);
-    } else if (event?.type === "activity" && state.dmMode === "DM_GRACE" && state.unread === "zero") {
+    } else if ((event?.type === "activity" || event?.type === "message-sent") &&
+        state.dmMode === "DM_GRACE" && state.unread === "zero") {
       state.dmDeadline = now + settings.graceSeconds * 1000;
       state.dmDurationMs = settings.graceSeconds * 1000;
+    }
+    if (event?.type === "start-send" && state.sendDeadline === null &&
+        state.dmMode !== "CHECKING" && state.fullDeadline === null) {
+      state.sendDeadline = now + sendDurationMs;
+    } else if (event?.type === "message-sent" && state.sendDeadline !== null) {
+      state.sendDeadline = now + sendDurationMs;
     } else if (event?.type === "start-full" && state.fullDeadline === null) {
       // The background dispatches this event only after validating the timed
       // challenge and the explicit start action. An active grant is immutable.
@@ -162,20 +176,23 @@
     const dmMode = dmExpired ? "BLOCKED" : state.dmMode;
     const dmDeadline = dmExpired ? null : state.dmDeadline;
     const fullDeadline = state.fullDeadline !== null && now < state.fullDeadline ? state.fullDeadline : null;
+    const sendDeadline = state.sendDeadline !== null && now < state.sendDeadline ? state.sendDeadline : null;
+    const sending = dmMode !== "DM_UNREAD" && sendDeadline !== null && sendDeadline >= (dmDeadline ?? 0);
     return Object.freeze({
-      mode: fullDeadline !== null ? "FULL" : dmMode,
+      mode: fullDeadline !== null ? "FULL" : sending ? "DM_SEND" : dmMode,
       unread: state.unread,
-      deadline: fullDeadline ?? dmDeadline,
+      deadline: fullDeadline ?? (sending ? sendDeadline : dmDeadline),
       dmMode,
       dmDeadline,
+      sendDeadline,
       fullDeadline,
-      dmDurationMs: dmDeadline === null ? null : state.dmDurationMs,
+      dmDurationMs: sending ? sendDurationMs : dmDeadline === null ? null : state.dmDurationMs,
       fullDurationMs: fullDeadline === null ? null : state.fullDurationMs,
     });
   }
 
   function nextDeadline(state) {
-    const deadlines = [state.checkingDeadline, state.dmDeadline, state.fullDeadline].filter(value => value !== null);
+    const deadlines = [state.checkingDeadline, state.dmDeadline, state.sendDeadline, state.fullDeadline].filter(value => value !== null);
     return deadlines.length ? Math.min(...deadlines) : null;
   }
 

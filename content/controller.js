@@ -3,8 +3,8 @@
 
   const gate = AntiScrollGate;
   const unread = AntiScrollUnreadSession;
-  const modes = new Set(["CHECKING", "BLOCKED", "DM_UNREAD", "DM_GRACE", "TEMP_DM", "FULL"]);
-  const timedModes = new Set(["DM_GRACE", "TEMP_DM", "FULL"]);
+  const modes = new Set(["CHECKING", "BLOCKED", "DM_UNREAD", "DM_GRACE", "TEMP_DM", "DM_SEND", "FULL"]);
+  const timedModes = new Set(["DM_GRACE", "TEMP_DM", "DM_SEND", "FULL"]);
   let access = null;
   let instance = null;
   let revision = -1;
@@ -23,6 +23,7 @@
   let current = unread.getCurrent();
   let reliableAt = null;
   let countdown = null;
+  let inboxHandoff = false;
 
   async function send(type, fields = {}) {
     if (!current) return Promise.resolve(null);
@@ -34,37 +35,83 @@
     start: () => send("challenge-start"),
     cancel: id => send("challenge-cancel", { id }),
     submit: (id, input) => send("challenge-submit", { id, input }),
+    startSend,
   });
 
-  function cover(message) {
+  async function startSend() {
+    if (!active || awaiting || !gate.isCovered() || !access ||
+        ["CHECKING", "FULL"].includes(access.mode)) return false;
+    const documentId = current?.documentId;
+    const requestedRoot = document.documentElement;
+    const requestedPath = location.pathname;
+    const requestedInstance = instance;
+    const message = await send("start-send");
+    if (!validAccess(message) || !(message.snapshot.sendDeadline > Date.now())) return false;
+    if (!active || awaiting || current?.documentId !== documentId ||
+        document.documentElement !== requestedRoot || location.pathname !== requestedPath ||
+        (instance !== requestedInstance && message.instance !== instance)) return true;
+    acceptBroadcast(message);
+    if (!awaiting && access.mode !== "FULL" && access.sendDeadline > Date.now() && !inboxHandoff &&
+        !AntiScrollRoutes.isDmRoute(AntiScrollRoutes.classifyRoute(location.href))) {
+      inboxHandoff = true;
+      location.replace("/direct/inbox/");
+    }
+    return true;
+  }
+
+  const sendActivity = AntiScrollSendActivity.start({
+    eligible: () => {
+      if (!active || awaiting || gate.isCovered() || !access ||
+          (localDeadline !== null && (deadlineExpired || remainingTime() <= 0))) return false;
+      const now = Date.now();
+      return access.sendDeadline > now || (access.dmMode === "DM_GRACE" &&
+        access.unread === "zero" && access.dmDeadline > now);
+    },
+    onSent: () => { send("message-sent").then(message => {
+      if (active && validAccess(message)) acceptBroadcast(message);
+    }).catch(() => {}); },
+  });
+
+  function cover(message, phase = "paused") {
     countdown?.update(null);
-    gate.cover(message);
+    gate.cover(message, phase);
   }
 
   const navigation = AntiScrollNavigation.create({
-    cover: () => cover("This page is outside your DM access."),
-    navigate: path => location.replace(path),
+    cover: () => {
+      if (awaiting) showCheckStatus();
+      else cover("This page is outside your DM access.");
+    },
+    navigate: path => {
+      if (path === "/direct/inbox/") inboxHandoff = true;
+      location.replace(path);
+    },
     onRouteChange: () => {
       if (!revalidateDocument()) reconcile();
     },
   });
 
+  function showCheckStatus() {
+    if (current?.kind === "positive") cover("Preparing your DM access.", "found");
+    else cover("Waiting for Instagram to report unread messages.", "checking");
+  }
+
   function checking() {
     challenge.setAvailable(false);
     gate.setRecovery(null);
-    cover("Waiting for the unread-message check.");
+    showCheckStatus();
   }
 
-  function beginRevalidation(message) {
+  function beginRevalidation() {
     awaiting = true;
+    sendActivity.reset();
+    inboxHandoff = false;
     requestSerial += 1;
     buffered.clear();
     clearTimeout(deadlineTimer);
     clearTimeout(retryTimer);
     retryCount = 0;
-    challenge.setAvailable(false);
-    gate.setRecovery(null);
-    cover(message ?? "Waiting for the unread-message check.");
+    checking();
   }
 
   function revalidateDocument() {
@@ -98,12 +145,13 @@
       return;
     }
     if (localDeadline !== null && (deadlineExpired || remainingTime() <= 0)) {
+      inboxHandoff = false;
       // A challenge already visible on a disallowed route is independent of
       // the expiring DM grant. Preserve its draft while revalidating access.
       if (!gate.isCovered()) challenge.setAvailable(false);
       gate.setRecovery(null);
-      cover("Your access window has ended.");
       navigation.reconcile({ ...access, mode: "BLOCKED", deadline: null });
+      cover("Your access window has ended.");
       if (!deadlineExpired) {
         deadlineExpired = true;
         sync();
@@ -114,14 +162,17 @@
       deadlineTimer = setTimeout(reconcile, Math.max(0, remainingTime()));
     }
     if (access.mode === "CHECKING") {
+      inboxHandoff = false;
       navigation.reconcile(access);
       checking();
     } else if (access.mode === "BLOCKED") {
+      inboxHandoff = false;
       navigation.reconcile(access);
       gate.setRecovery(null);
       cover("Take a moment before choosing to browse Instagram.");
       challenge.setAvailable(true);
     } else if (navigation.reconcile(access)) {
+      inboxHandoff = false;
       challenge.setAvailable(false);
       gate.setRecovery(null);
       gate.reveal();
@@ -130,6 +181,12 @@
         if (!countdown) countdown = AntiScrollCountdown.mount(root);
         countdown.update({ mode: access.mode, deadline: access.deadline, durationMs });
       } else countdown?.update(null);
+    } else if (inboxHandoff) {
+      challenge.setAvailable(true);
+      gate.setRecovery(null);
+      if (access.mode === "DM_UNREAD") cover("Opening your messages.", "found");
+      else if (access.mode === "TEMP_DM") cover("Message status is unavailable. Opening temporary DM access.", "checking");
+      else cover("Opening your DM-only access.");
     } else {
       cover("This page is outside your DM access.");
       challenge.setAvailable(true);
@@ -151,6 +208,8 @@
     return message?.type === "antiscroll:access" && typeof message.instance === "string" &&
       Number.isSafeInteger(message.revision) && message.revision >= 0 && modes.has(snapshot?.mode) &&
       (timedModes.has(snapshot.mode) ? Number.isFinite(snapshot.deadline) : snapshot.deadline === null) &&
+      (snapshot.sendDeadline == null || Number.isFinite(snapshot.sendDeadline)) &&
+      (snapshot.mode !== "DM_SEND" || snapshot.deadline === snapshot.sendDeadline) &&
       (snapshot.nativeLeaseUntil === undefined ||
         (snapshot.mode === "DM_UNREAD" && Number.isFinite(snapshot.nativeLeaseUntil)));
   }
@@ -243,7 +302,8 @@
   });
 
   unread.subscribe(result => {
-    const lostPositive = current?.kind === "positive" && result.kind === "unknown";
+    const wasPositive = current?.kind === "positive";
+    const lostPositive = wasPositive && result.kind === "unknown";
     // Title-only changes can advance the observation sequence without making
     // an unchanged badge newly reliable. Preserve its original signal time,
     // including when a background restart loses its per-document history.
@@ -254,6 +314,15 @@
     }
     current = result;
     if (revalidateDocument()) return;
+    if (active && gate.isCovered()) {
+      // Expose reliable positive evidence immediately while the background
+      // confirms authorization, without holding back an allowed reveal.
+      if (awaiting || access?.mode === "CHECKING" || (access?.mode === "BLOCKED" && result.kind === "positive")) {
+        showCheckStatus();
+      } else if (access?.mode === "BLOCKED" && wasPositive) {
+        cover("Take a moment before choosing to browse Instagram.");
+      }
+    }
     // An indefinite DM grant based on this document's evidence must be
     // revalidated when that evidence disappears. The background may still
     // authorize DM access from another document or an active fallback.

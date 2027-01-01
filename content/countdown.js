@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const labels = Object.freeze({ DM_GRACE: "DM grace", TEMP_DM: "Temporary DMs", FULL: "Browsing" });
+  const labels = Object.freeze({ DM_GRACE: "DM grace", TEMP_DM: "Temporary DMs", DM_SEND: "Messages", FULL: "Browsing" });
 
   // The caller supplies the deadline and the duration captured when the grant
   // was created. This view never makes an access decision.
