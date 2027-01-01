@@ -3,11 +3,14 @@
   const events = [];
   const controlMarkers = new Set([
     "cold-home", "unread-reload", "positive-arrival", "read-last",
-    "non-dm-notification", "account-switch-a-to-b", "account-switch-b-to-a",
+    "non-dm-notification", "account-switch-a-to-b", "account-switch-b-to-a", "account-reload-a",
   ]);
   const started = performance.now();
   const documents = new Map();
   const timingEpisodes = new Map();
+  const controls = [];
+  let generation = 0;
+  let clearedAt = -Infinity;
   let serial = 0;
   const knownKeys = new Set([
     "data", "errors", "extensions", "viewer", "get_slide_mailbox_for_iris_subscription",
@@ -25,6 +28,10 @@
   function record(event) {
     events.push({sequence: ++serial, elapsedMs: Math.round(performance.now() - started), ...event});
     if (events.length > 100) events.shift();
+    return serial;
+  }
+  function controlAt(requestStartedAt) {
+    return controls.findLast(control => control.at < requestStartedAt) ?? null;
   }
   function timingKey(documentId, episode) {
     return `${documentId ?? "unavailable"}:${episode}`;
@@ -128,10 +135,14 @@
     return {...result, fields: [...fields].slice(0, 100), countCandidates: [...candidates].map(([field, counts]) => ({field, counts: [...counts]}))};
   }
   AntiScrollGraphQL.observe(browser.webRequest, classify, ({tabId, documentId, requestStartedAt, operation, result, token, payload}) => {
+    if (requestStartedAt <= clearedAt) return;
     const now = Date.now();
+    const control = controlAt(requestStartedAt);
+    const attribution = {control: control?.mark ?? null, controlSequence: control?.id ?? null};
+    const resultGeneration = generation;
     const document = documents.get(tabId);
     const navMs = document?.nativeId === documentId ? Math.round(now - document.timeOrigin) : null;
-    record({event: "native", operation, navMs, responseMs: Math.max(0, Math.round(now - requestStartedAt)), ...result});
+    record({event: "native", operation, navMs, responseMs: Math.max(0, Math.round(now - requestStartedAt)), ...result, ...attribution});
     if (operation === "IGDChatTabsJewelOffMsysQuery") {
       if (token) {
         // observe() validates and starts hashing synchronously. Drop our only
@@ -139,17 +150,19 @@
         const pending = AntiScrollAccountContinuity.observe(token, operation, payload, now);
         payload = null;
         Promise.resolve(pending).then(continuity => {
+          if (resultGeneration !== generation) return;
           record({event: "account-continuity", category: continuity.category,
             navMs,
-            responseMs: continuity.responseLatencyMs === null ? null : Math.round(continuity.responseLatencyMs)});
+            responseMs: continuity.responseLatencyMs === null ? null : Math.round(continuity.responseLatencyMs), ...attribution});
         }, () => {
+          if (resultGeneration !== generation) return;
           record({event: "account-continuity", category: "missing", navMs,
-            responseMs: Math.max(0, Math.round(now - requestStartedAt))});
+            responseMs: Math.max(0, Math.round(now - requestStartedAt)), ...attribution});
         });
       } else {
         payload = null;
         record({event: "account-continuity", category: "missing", navMs,
-          responseMs: Math.max(0, Math.round(now - requestStartedAt))});
+          responseMs: Math.max(0, Math.round(now - requestStartedAt)), ...attribution});
       }
     }
   }, beginAccountObservation);
@@ -162,11 +175,17 @@
     if (message?.type === "clear-events" && fromEventsPage) {
       events.length = 0;
       timingEpisodes.clear();
+      controls.length = 0;
+      generation += 1;
+      clearedAt = Date.now();
       AntiScrollAccountContinuity.clear();
       return Promise.resolve(true);
     }
     if (message?.type === "mark-control" && fromEventsPage && controlMarkers.has(message.marker)) {
-      record({ event: "control", marker: message.marker });
+      const at = Date.now();
+      const id = record({ event: "control", marker: message.marker });
+      controls.push({at, id, mark: message.marker});
+      if (controls.length > 100) controls.shift();
       return Promise.resolve(true);
     }
     if (message?.type !== "timing" || sender.frameId !== 0 || !Number.isSafeInteger(sender.tab?.id) ||
@@ -259,5 +278,9 @@
     if (document?.storeKey) AntiScrollAccountContinuity.forgetTab(document.storeKey, tabId);
     documents.delete(tabId);
   });
-  browser.browserAction.onClicked.addListener(() => browser.runtime.openOptionsPage());
+  browser.browserAction.onClicked.addListener(tab => {
+    const options = { url: browser.runtime.getURL("events.html"), active: true };
+    if (Number.isInteger(tab?.windowId)) options.windowId = tab.windowId;
+    return browser.tabs.create(options);
+  });
 })();

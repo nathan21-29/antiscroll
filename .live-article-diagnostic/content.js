@@ -45,7 +45,7 @@
   const documentTag = crypto.getRandomValues(new Uint32Array(1))[0];
 
   function emit(event) {
-    browser.runtime.sendMessage({type: "observation", event: {...event, documentTag, episode,
+    browser.runtime.sendMessage({type: "observation", occurredAt: performance.timeOrigin + performance.now(), event: {...event, documentTag, episode,
       navMs: Math.round(performance.now())}}).catch(() => {});
   }
 

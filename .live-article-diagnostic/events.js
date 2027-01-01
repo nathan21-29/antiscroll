@@ -1,7 +1,7 @@
 async function update() {
   try {
     const events = await browser.runtime.sendMessage({type: "read-events"});
-    document.querySelector("#events").textContent = events.slice().reverse().map(event => JSON.stringify(event)).join("\n");
+    document.querySelector("#events").textContent = events.slice().reverse().map(event => JSON.stringify(event)).join("\n") || "No events yet.";
   } catch {
     document.querySelector("#events").textContent = "Observer unavailable.";
   }

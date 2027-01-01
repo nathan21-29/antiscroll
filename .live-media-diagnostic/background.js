@@ -17,5 +17,9 @@
     events.push({sequence: ++sequence, elapsedMs: Math.round(performance.now() - started), ...message.event});
     if (events.length > 100) events.shift();
   });
-  browser.browserAction.onClicked.addListener(() => browser.runtime.openOptionsPage());
+  browser.browserAction.onClicked.addListener(tab => {
+    const options = { url: browser.runtime.getURL("events.html"), active: true };
+    if (Number.isInteger(tab?.windowId)) options.windowId = tab.windowId;
+    return browser.tabs.create(options);
+  });
 })();
