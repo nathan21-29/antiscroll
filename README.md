@@ -17,8 +17,9 @@ Sometimes you open Instagram to reply to a friend and end up spending half an ho
 
 - **Messages first.** Open your inbox when unread DMs arrive and finish conversations during a configurable grace period.
 - **DM-only access.** Keep the home feed, Explore and general Reels browsing gated while allowing supported posts and reels shared in conversations.
+- **Start a conversation.** Choose **I want to send a message** on the pause screen for five minutes of DM-only access, renewed when an outgoing message is confirmed by the conversation UI.
 - **Intentional browsing.** Complete a typing challenge and a short wait to unlock a limited full-access session.
-- **A calm pause screen.** An interactive particle globe and softly animated rose-colored background create a moment to reconsider opening Instagram.
+- **A calm pause screen.** An interactive particle globe and softly animated white lava-lamp background create a moment to reconsider opening Instagram.
 - **Shared access timers.** See the time remaining, with deadlines that follow you across tabs and survive refreshes.
 - **Local by design.** Settings, challenge validation and access state stay on your device. No external services or telemetry are required.
 
@@ -30,6 +31,7 @@ Sometimes you open Instagram to reply to a friend and end up spending half an ho
 | Last unread DM read | Begin a DM-only grace period. |
 | No unread DMs | Show the pause screen once the detector confirms the inbox is empty. |
 | Unread status unknown | Allow one bounded DM-only session while detection continues. |
+| Want to send a message | Choose **I want to send a message** to open DMs for five minutes. Sending a message renews the timer. |
 | Want to browse | Choose **Continue anyway**, complete the wait and typing challenge, then select **Start browsing**. |
 | Time runs out | Cover Instagram again in the current tab. |
 
@@ -88,7 +90,7 @@ The archive is generated in `dist/`. The smoke test uses a disposable profile an
 
 ## Project status
 
-The local beta is installable and has been tested with synthetic fixtures in Zen. Initial global zero-unread detection, real message activity resets, shared-media variants and account switching still require authenticated Instagram verification.
+Earlier local beta builds passed synthetic fixtures in Zen. The current archive passes Node regression and package integrity checks, with the latest isolated browser run blocked at headless startup. Initial global zero-unread detection, real message activity resets, shared-media variants and account switching still require authenticated Instagram verification.
 
 | Document | Contents |
 | --- | --- |

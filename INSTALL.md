@@ -16,7 +16,7 @@ The add-on should now appear in the temporary extensions list. Instagram's first
 
 If you have built the beta ZIP using `node scripts/package.mjs` from the repository root, extract the archive from `dist/` to a folder. Follow the same steps above and select the extracted folder's `manifest.json`.
 
-The ZIP is an unsigned local beta archive. AntiScroll does not currently have a permanent signed release for installation from an add-on store.
+The ZIP is an unsigned local beta archive. AntiScroll does not currently have a permanent signed release for installation from an add-on store. The archive includes the Apache 2.0 license and the bundled Montserrat font's SIL Open Font License.
 
 ## Change the settings
 
@@ -41,7 +41,15 @@ To stop using it now, click **Remove** for AntiScroll on the debugging page, the
 ## Current beta limitations
 
 - Instagram does not expose a verified global initial-zero DM marker in the tested cases. If unread status stays unknown, AntiScroll provides one bounded DM-only fallback for the configured grace duration, then gates the page. This can mean an initially empty account is not blocked immediately.
-- Media shared in DMs is currently allowed only when an exact media link can be verified inside a conversation message. Anchorless previews and viewers that keep the same URL remain gated pending live validation.
-- Grace reset from message activity without a DM badge transition is not verified. Typing, failed sends, or incoming messages while unread count is zero must be checked against live Instagram behavior.
+- Shared media can be opened from an exact conversation link or a native preview that opens an identifiable individual media route and viewer. Other viewers remain gated. Native variants still need live validation.
+- Outgoing text sends can renew explicit message access or active known-zero grace after a unique matching new message appears. Live confirmation of successful/failed sends and attachments is pending. Incoming activity without a badge transition still needs a verified native signal.
 - Switching Instagram accounts within the same Zen cookie store has no verified detection marker. Separate Firefox cookie stores have separate AntiScroll access state.
 - Authenticated Instagram acceptance is still pending for initial page visibility, notification-only behavior, shared-media variants, and live access timing. The local synthetic checks do not establish those production behaviors.
+
+## Review and privacy notes
+
+For a local review, load `manifest.json` as described above, then open Instagram in an existing logged-in session. AntiScroll does not supply an Instagram account. An initially empty inbox may receive one bounded DM-only window while unread status remains unknown. Use **Continue anyway** to verify that the wait, correctly typed words and **Start browsing** are all required. Use **I want to send a message** to open the inbox with a five-minute window. Test expiry in another Instagram tab and use **AntiScroll settings** to inspect the duration controls.
+
+The Instagram host permissions limit page access to the two Instagram origins. The web request permissions allow passive observation of native GraphQL responses; original bytes are forwarded unchanged. The extension uses local storage for settings and authorization metadata, alarms for deadline reconciliation, and navigation events for route checks. Native receipt and viewer identifiers are processed transiently for unread classification. Message text used to confirm a send is compared locally and is not stored. AntiScroll does not send collected data to an external service. Optional anonymous timing diagnostics are off by default. Private-window authorization is held in memory.
+
+The repository checks can be run without an Instagram account using `node --test tests/*.test.mjs` and `node scripts/package.mjs --check`. Firefox compatibility beyond the tested Zen environment and authenticated acceptance remain to be verified before a public release.
