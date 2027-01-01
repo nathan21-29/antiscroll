@@ -25,22 +25,22 @@
         bottom: max(12px, env(safe-area-inset-bottom)) !important;
         z-index: 2147483646 !important;
         pointer-events: none !important;
-        color-scheme: dark !important;
+        color-scheme: var(--as-color-scheme, dark) !important;
       }
       .indicator {
         display: flex; align-items: center; gap: 8px;
         box-sizing: border-box; padding: 7px 11px 7px 8px;
-        border: 1px solid #73645f; border-radius: 999px;
-        background: #181615; color: #f0d3c9;
-        box-shadow: 0 2px 12px #0006;
+        border: 1px solid var(--as-border, #73645f); border-radius: 999px;
+        background: var(--as-panel, #181615); color: var(--as-timer-fill, #f0d3c9);
+        box-shadow: 0 2px 12px color-mix(in srgb, var(--as-shadow, #000) 40%, transparent);
         font: 600 13px/1.2 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
         font-variant-numeric: tabular-nums;
       }
       .pie {
         display: block; width: 20px; height: 20px; flex: none; border-radius: 50%;
-        background: conic-gradient(#f0d3c9 0deg var(--remaining), #50423e var(--remaining) 360deg);
+        background: conic-gradient(var(--as-timer-fill, #f0d3c9) 0deg var(--remaining), var(--as-timer-track, #50423e) var(--remaining) 360deg);
       }
-      .mode { color: #d0c1bd; font-weight: 400; }
+      .mode { color: var(--as-secondary-text, #d0c1bd); font-weight: 400; }
       @media (max-width: 420px), (max-height: 420px) {
         :host { right: 6px !important; bottom: 6px !important; }
         .indicator { padding: 4px 8px 4px 6px; gap: 5px; font-size: 12px; }
@@ -58,6 +58,8 @@
     indicator.setAttribute("aria-hidden", "true");
     indicator.append(pie, modeText, timeText);
     shadow.append(indicator);
+    const stopTheme = globalThis.AntiScrollThemes?.subscribe(theme =>
+      globalThis.AntiScrollThemes.apply(host, theme));
     host.setAttribute("role", "timer");
     host.setAttribute("aria-live", "off");
 
@@ -128,6 +130,7 @@
 
     function destroy() {
       destroyed = true;
+      stopTheme?.();
       grant = null;
       hide();
       document.removeEventListener("visibilitychange", render);

@@ -22,6 +22,8 @@
   let settings = AntiScrollSettings.defaults;
   let storageReadable = true;
   let queue = Promise.resolve();
+  let recreationLedger = null;
+  let privateLedger = null;
 
   function isInstagram(value) {
     try {
@@ -109,9 +111,10 @@
 
   let loadedContexts = {};
   function loadStorage() {
-    return browser.storage.local.get(["settings", "authorization", "authorizationContexts"]).then(stored => {
+    return browser.storage.local.get(["settings", "authorization", "authorizationContexts", "recreationLedger"]).then(stored => {
       storageReadable = true;
       settings = AntiScrollSettings.normalize(stored.settings);
+      recreationLedger = stored.recreationLedger ?? null;
       loadedContexts = stored.authorizationContexts && typeof stored.authorizationContexts === "object"
         ? stored.authorizationContexts : {};
       loadedContexts = Object.fromEntries(Object.entries(loadedContexts)
@@ -133,6 +136,39 @@
   }
   const loaded = loadStorage();
 
+  function recreationPolicy({ private: ephemeral = false, now = Date.now() } = {}) {
+    const ledger = AntiScrollFriction.ledgerFor(ephemeral ? privateLedger : recreationLedger, now);
+    return AntiScrollFriction.policy(settings, ledger.count, ledger.day);
+  }
+
+  // Call inside run(). The same storage write contains both the site's grant
+  // and the daily count. Nothing is changed in memory when the write fails.
+  async function commitRecreation({ private: ephemeral = false, now = Date.now(), challenge, writes, site }) {
+    if (!storageReadable || !["instagram", "youtube"].includes(site) || !challenge?.policy ||
+        !Number.isSafeInteger(now) || !writes || typeof writes !== "object") return { ok: false, reason: "invalid" };
+    const policy = recreationPolicy({ private: ephemeral, now });
+    if (AntiScrollFriction.stricter(policy, challenge.policy)) return { ok: false, reason: "stricter", policy };
+    const ledger = AntiScrollFriction.ledgerFor(ephemeral ? privateLedger : recreationLedger, now);
+    const next = { ...ledger, count: Math.min(Number.MAX_SAFE_INTEGER, ledger.count + 1) };
+    if (!ephemeral) {
+      try { await browser.storage.local.set({ ...writes, recreationLedger: next }); }
+      catch { return { ok: false, reason: "storage", policy }; }
+      recreationLedger = next;
+    } else privateLedger = next;
+    if (globalThis.AntiScrollUsageService && challenge.id) {
+      Promise.resolve(AntiScrollUsageService.outcome(site, "override", challenge.id, ephemeral)).catch(() => {});
+    }
+    return { ok: true, policy };
+  }
+
+  globalThis.AntiScrollRecreation = Object.freeze({
+    ready: loaded,
+    run: enqueue,
+    policy: recreationPolicy,
+    commit: commitRecreation,
+    clearPrivate() { privateLedger = null; },
+  });
+
   async function ensureContext(ctx) {
     await loaded;
     if (ctx.state === null) ctx.state = authority.create(Date.now());
@@ -140,6 +176,15 @@
 
   function snapshotMessage(ctx) {
     return { type: "antiscroll:access", instance, revision: ctx.revision, snapshot: ctx.currentSnapshot };
+  }
+
+  function updateUsage(tabId, ctx, snapshot) {
+    if (!globalThis.AntiScrollUsageService) return;
+    const mode = snapshot.mode === "FULL" ? "recreational" :
+      ["DM_UNREAD", "DM_GRACE", "DM_SEND", "TEMP_DM"].includes(snapshot.mode) ? "messaging" : "blocked";
+    AntiScrollUsageService.setTab(tabId, { site: "instagram", mode, private: !ctx.persistent,
+      allowedModes: mode === "recreational" ? ["blocked"] : mode === "messaging" ? ["shared-media", "blocked"] : [],
+      deadline: snapshot.nativeLeaseUntil ?? snapshot.deadline });
   }
 
   function expireNativeLease(ctx, now) {
@@ -223,6 +268,7 @@
     const snapshot = authority.snapshot(ctx.storageHealthy ? ctx.state : authority.restore({}, afterWrite, settings), afterWrite);
     const next = snapshot.mode === "DM_UNREAD" && ctx.nativeLeaseDeadline !== null
       ? { ...snapshot, nativeLeaseUntil: ctx.nativeLeaseDeadline } : snapshot;
+    for (const [tabId, document] of documents) if (document.partitionKey === ctx.key) updateUsage(tabId, ctx, next);
     if (JSON.stringify(next) !== JSON.stringify(ctx.currentSnapshot)) {
       ctx.currentSnapshot = next;
       ctx.revision += 1;
@@ -245,9 +291,28 @@
   }
 
   function invalidateChallenge(tabId) {
-    if (!challenges.delete(tabId)) return;
+    const challenge = challenges.get(tabId);
+    if (!challenge || !challenges.delete(tabId)) return;
     const document = documents.get(tabId);
-    if (document) send(tabId, document, { type: "antiscroll:challenge-invalidated" });
+    if (document) send(tabId, document, { type: "antiscroll:challenge-invalidated", id: challenge.id });
+  }
+
+  function invalidateContextChallenges(ctx, exceptTabId = null) {
+    for (const tabId of challenges.keys()) {
+      if (tabId !== exceptTabId && documents.get(tabId)?.partitionKey === ctx.key) invalidateChallenge(tabId);
+    }
+  }
+
+  function challengeFor(document, ephemeral, now, policy = recreationPolicy({ private: ephemeral, now })) {
+    const challenge = AntiScrollChallenge.createChallenge({ wordCount: policy.wordCount,
+      waitMs: policy.waitSeconds * 1000, now, monotonicNow: performance.now() });
+    return Object.freeze({ ...challenge, policy, site: "instagram", documentId: document.id });
+  }
+
+  function usageOutcome(site, kind, id, ephemeral) {
+    if (globalThis.AntiScrollUsageService) {
+      Promise.resolve(AntiScrollUsageService.outcome(site, kind, id, ephemeral)).catch(() => {});
+    }
   }
 
   async function forget(tabId, sequence, releaseEphemeral = false) {
@@ -263,6 +328,7 @@
     }
     invalidateChallenge(tabId);
     documents.delete(tabId);
+    globalThis.AntiScrollUsageService?.removeTab(tabId, "instagram");
     if (ctx?.sourceTab === tabId) {
       expireNativeLease(ctx, Date.now());
       ctx.sourceTab = null;
@@ -368,7 +434,9 @@
         await transition(ctx, { type: "tick" });
         if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return null;
         invalidateChallenge(tabId);
-        return transition(ctx, { type: "start-send" });
+        const result = await transition(ctx, { type: "start-send" });
+        if (ctx.storageHealthy && result?.snapshot?.sendDeadline > Date.now()) invalidateContextChallenges(ctx);
+        return result;
       }
       case "antiscroll:message-sent": {
         // A send confirmed by the original document may settle after the
@@ -385,23 +453,52 @@
         if (!eligibleTab(sender, message, document)) return null;
         await transition(ctx, { type: "tick" });
         if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return null;
-        const pending = challenges.get(tabId);
-        if (pending) return pending;
-        const challenge = AntiScrollChallenge.createChallenge({ wordCount: settings.wordCount, waitMs: settings.waitSeconds * 1000, now: Date.now() });
+        // A fresh explicit start always gets a fresh prompt and wait. A lost
+        // cancellation or response must not revive an older completed wait.
+        const challenge = challengeFor(document, !ctx.persistent, Date.now());
         challenges.set(tabId, challenge); return challenge;
       }
-      case "antiscroll:challenge-cancel":
-        if (challenges.get(tabId)?.id === message.id) challenges.delete(tabId);
+      case "antiscroll:challenge-cancel": {
+        if (challenges.get(tabId)?.id === message.id) {
+          challenges.delete(tabId);
+          if (message.explicit === true) usageOutcome("instagram", "cancel", message.id, !ctx.persistent);
+        }
+        return null;
+      }
+      case "antiscroll:usage-leave":
+        if (eligibleTab(sender, message, document) && ctx.currentSnapshot?.mode !== "FULL") {
+          usageOutcome("instagram", "leave", document.id, !ctx.persistent);
+        }
         return null;
       case "antiscroll:challenge-submit": {
         if (!eligibleTab(sender, message, document)) return false;
         const challenge = challenges.get(tabId);
         if (!challenge || challenge.id !== message.id || typeof message.input !== "string" || message.input.length > 2000 ||
-            !AntiScrollChallenge.isComplete(challenge, message.input, Date.now())) return false;
+            !AntiScrollChallenge.isComplete(challenge, message.input, Date.now(), performance.now())) return false;
         await transition(ctx, { type: "tick" });
         if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return false;
+        const now = Date.now();
+        const next = authority.transition(ctx.state, { type: "start-full" }, now, settings);
+        if (next.fullDeadline === null || next.fullDeadline === ctx.state.fullDeadline) return false;
+        const durable = persistedState({ ...ctx, state: next });
+        const staged = { ...loadedContexts, [ctx.key]: durable };
+        const result = await commitRecreation({ private: !ctx.persistent, now, challenge, site: "instagram",
+          writes: { authorizationContexts: staged } });
+        if (!result.ok) {
+          if (result.reason === "stricter") {
+            const replacement = challengeFor(document, !ctx.persistent, Date.now(), result.policy);
+            challenges.set(tabId, replacement);
+            return { replacement };
+          }
+          return false;
+        }
+        if (ctx.persistent) loadedContexts = staged;
+        ctx.state = next;
+        ctx.lastSaved = JSON.stringify(durable);
+        ctx.storageHealthy = true;
         challenges.delete(tabId);
-        await transition(ctx, { type: "start-full" });
+        invalidateContextChallenges(ctx);
+        await transition(ctx, { type: "tick" });
         return ctx.currentSnapshot?.mode === "FULL";
       }
       default: return null;
@@ -410,8 +507,16 @@
 
   const requestTypes = new Set(["antiscroll:hello", "antiscroll:observation", "antiscroll:sync", "antiscroll:pagehide",
     "antiscroll:challenge-start", "antiscroll:challenge-cancel", "antiscroll:challenge-submit",
-    "antiscroll:start-send", "antiscroll:message-sent"]);
+    "antiscroll:start-send", "antiscroll:message-sent", "antiscroll:usage-leave"]);
   browser.runtime.onMessage.addListener((message, sender) => {
+    if (message?.type === "antiscroll:friction-preview" && sender.id === browser.runtime.id &&
+        typeof browser.runtime.getURL === "function" && sender.url === browser.runtime.getURL("options/index.html")) {
+      return enqueue(async () => {
+        await loaded;
+        if (!storageReadable) return null;
+        return recreationPolicy({ private: sender.tab?.incognito === true, now: Date.now() });
+      });
+    }
     if (!requestTypes.has(message?.type) || !validSender(message, sender)) return;
     return enqueue(() => handle(message, sender));
   });
@@ -438,6 +543,14 @@
       releaseEphemeralTab(tabId);
     }).catch(() => {});
   });
+  if (browser.windows?.onRemoved && browser.windows?.getAll) {
+    browser.windows.onRemoved.addListener(() => {
+      enqueue(async () => {
+        const windows = await browser.windows.getAll();
+        if (!windows.some(window => window.incognito)) privateLedger = null;
+      }).catch(() => {});
+    });
+  }
   browser.tabs.onUpdated.addListener((tabId, change) => {
     const document = documents.get(tabId);
     if (!document || !(change.status === "loading" || (change.url && !isInstagram(change.url)))) return;

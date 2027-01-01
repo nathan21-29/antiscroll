@@ -99,6 +99,7 @@ function harness(initialPath = thread) {
         gate.challenge = callbacks;
         return {
           setAvailable(value) { gate.available = value; },
+          invalidate(id) { gate.invalidated = id; },
           reset() { gate.resets += 1; },
         };
       },

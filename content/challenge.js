@@ -29,9 +29,9 @@
       content: ""; position: absolute; z-index: 0; pointer-events: none;
       top: -3rem; bottom: -3rem; left: 50%; width: 100vw;
       transform: translateX(-50%);
-      background: linear-gradient(to bottom, transparent, rgb(0 0 0 / 12%) 12%,
-        rgb(0 0 0 / 48%) 25%, rgb(0 0 0 / 80%) 40%, rgb(0 0 0 / 80%) 60%,
-        rgb(0 0 0 / 48%) 75%, rgb(0 0 0 / 12%) 88%, transparent);
+      background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--as-scrim, #000) 12%, transparent) 12%,
+        color-mix(in srgb, var(--as-scrim, #000) 48%, transparent) 25%, color-mix(in srgb, var(--as-scrim, #000) 80%, transparent) 40%, color-mix(in srgb, var(--as-scrim, #000) 80%, transparent) 60%,
+        color-mix(in srgb, var(--as-scrim, #000) 48%, transparent) 75%, color-mix(in srgb, var(--as-scrim, #000) 12%, transparent) 88%, transparent);
       filter: blur(10px);
     }
     .antiscroll-challenge .challenge-details > * {
@@ -39,7 +39,7 @@
     }
     @supports (backdrop-filter: blur(1px)) {
       .antiscroll-challenge .challenge-details::before {
-        background: rgb(0 0 0 / 80%);
+        background: color-mix(in srgb, var(--as-scrim, #000) 80%, transparent);
         backdrop-filter: blur(16px);
         mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 15%) 12%,
           rgb(0 0 0 / 60%) 25%, #000 40%, #000 60%,
@@ -50,7 +50,7 @@
       --tape-size: clamp(1.65rem, 7vw, 5rem);
       position: relative; isolation: isolate; overflow: hidden; box-sizing: border-box;
       width: 100%; height: 1.65em; margin-inline: auto;
-      background: transparent; color: #a5948e; font-family: 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
+      background: transparent; color: var(--as-typing-untyped, #a5948e); font-family: 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
       font-size: var(--tape-size); font-weight: 400; line-height: 1.3;
     }
     .antiscroll-challenge .challenge-track {
@@ -60,14 +60,14 @@
       will-change: transform;
     }
     .antiscroll-challenge .challenge-track > span { position: relative; }
-    .antiscroll-challenge .challenge-current:not(.challenge-correct):not(.challenge-error):not(.challenge-extra) { color: #f0d3c9; }
-    .antiscroll-challenge .challenge-correct { color: #fff; }
-    .antiscroll-challenge .challenge-error { color: #bd4141; }
-    .antiscroll-challenge .challenge-extra { color: #883434; }
+    .antiscroll-challenge .challenge-current:not(.challenge-correct):not(.challenge-error):not(.challenge-extra) { color: var(--as-typing-caret, #f0d3c9); }
+    .antiscroll-challenge .challenge-correct { color: var(--as-typing-correct, #fff); }
+    .antiscroll-challenge .challenge-error { color: var(--as-typing-error, #bd4141); }
+    .antiscroll-challenge .challenge-extra { color: var(--as-typing-extra, #883434); }
     .antiscroll-challenge .challenge-track > .challenge-extra-text { position: static; display: flex; }
     .antiscroll-challenge .challenge-caret {
       position: absolute; z-index: 1; left: 50%; bottom: .12em; width: .58em; height: .07em;
-      transform: translateX(-50%); border-radius: 999px; background: #f0d3c9; pointer-events: none;
+      transform: translateX(-50%); border-radius: 999px; background: var(--as-typing-caret, #f0d3c9); pointer-events: none;
     }
     .antiscroll-challenge .challenge-input {
       position: absolute; inset: 0; z-index: 2; box-sizing: border-box;
@@ -84,8 +84,8 @@
     }
     .antiscroll-challenge .challenge-key {
       display: grid; place-items: center; flex: 0 1 1.8rem; min-width: 0;
-      height: 1.65rem; border: 1px solid #4c4441; border-radius: .25rem;
-      background: #343231; color: #b9aaa6; font-size: .8rem; line-height: 1;
+      height: 1.65rem; border: 1px solid var(--as-key-border, #4c4441); border-radius: .25rem;
+      background: var(--as-key-bg, #343231); color: var(--as-key-text, #b9aaa6); font-size: .8rem; line-height: 1;
     }
     .antiscroll-challenge .challenge-key.challenge-space { flex-basis: 8rem; }
     .antiscroll-challenge .challenge-key.challenge-pressed {
@@ -95,19 +95,19 @@
     .antiscroll-challenge .challenge-key.challenge-alternate { animation-name: challenge-key-react-alternate; }
     .antiscroll-challenge .challenge-key.challenge-alternate.challenge-wrong { animation-name: challenge-key-wrong-alternate; }
     @keyframes challenge-key-react {
-      from { background: #f0d3c9; color: #000; }
+      from { background: var(--as-key-active, #f0d3c9); color: var(--as-on-accent, #000); }
     }
     @keyframes challenge-key-wrong {
-      from { background: #883434; color: #fff; }
+      from { background: var(--as-key-error, #883434); color: var(--as-typing-correct, #fff); }
     }
     @keyframes challenge-key-react-alternate {
-      from { background: #f0d3c9; color: #000; }
+      from { background: var(--as-key-active, #f0d3c9); color: var(--as-on-accent, #000); }
     }
     @keyframes challenge-key-wrong-alternate {
-      from { background: #883434; color: #fff; }
+      from { background: var(--as-key-error, #883434); color: var(--as-typing-correct, #fff); }
     }
     .antiscroll-challenge .challenge-warning {
-      color: #f0d3c9; font-size: .85rem; line-height: 1.25; margin: 0;
+      color: var(--as-typing-caret, #f0d3c9); font-size: .85rem; line-height: 1.25; margin: 0;
       visibility: hidden;
     }
     .antiscroll-challenge .challenge-warning.warning-visible { visibility: visible; }
@@ -271,6 +271,9 @@
     focusWarning.setAttribute("aria-hidden", "true");
     const warnings = element("div", "challenge-warnings");
     warnings.append(capsWarning, focusWarning);
+    const policyNotice = element("p", "challenge-instructions");
+    policyNotice.setAttribute("role", "status");
+    policyNotice.hidden = true;
     const feedback = element("p", "challenge-feedback");
     feedback.setAttribute("role", "status");
     const actions = element("div", "challenge-actions");
@@ -278,7 +281,7 @@
     startButton.disabled = true;
     const cancelButton = button("Cancel");
     actions.append(startButton, cancelButton);
-    details.append(timer, instructions, stats, prompt, accessiblePrompt, keyboard, warnings, feedback, actions);
+    details.append(policyNotice, timer, instructions, stats, prompt, accessiblePrompt, keyboard, warnings, feedback, actions);
     const error = element("p", "challenge-feedback");
     error.setAttribute("role", "status");
     error.hidden = true;
@@ -302,15 +305,26 @@
     let correctCount = 0;
     let firstMismatch = Infinity;
     let wordEnds = [];
+    let displayDeadline = 0;
+    const invalidated = new Set();
+
+    function invalidate(id) {
+      if (typeof id !== "string" || !id || id.length > 128) return;
+      invalidated.add(id);
+      if (invalidated.size > 64) invalidated.delete(invalidated.values().next().value);
+      if (current?.id === id) reset(false);
+    }
+
+    function waitRemaining() { return Math.max(0, displayDeadline - performance.now()); }
 
     function setWarning(warning, visible) {
       warning.classList.toggle("warning-visible", visible);
       warning.setAttribute("aria-hidden", String(!visible));
     }
 
-    function cancelRemotely(id) {
+    function cancelRemotely(id, explicit = false) {
       try {
-        Promise.resolve(callbacks.cancel(id)).catch(() => {});
+        Promise.resolve(callbacks.cancel(id, explicit)).catch(() => {});
       } catch {
         // The extension may be reloading.
       }
@@ -321,11 +335,13 @@
       pressedKey = null;
     }
 
-    function reset(cancel = true) {
+    function reset(cancel = true, explicit = false) {
       generation++;
-      if (cancel && current) cancelRemotely(current.id);
+      if (cancel && current) cancelRemotely(current.id, explicit);
       window.removeEventListener("resize", measureTrack);
       current = null;
+      policyNotice.hidden = true;
+      policyNotice.textContent = "";
       clearInterval(interval);
       interval = null;
       busy = composing = false;
@@ -334,6 +350,7 @@
       correctCount = 0;
       firstMismatch = Infinity;
       wordEnds = [];
+      displayDeadline = 0;
       input.value = "";
       input.disabled = false;
       input.readOnly = false;
@@ -376,7 +393,7 @@
 
     function updateTime() {
       if (!current) return;
-      const remaining = Math.max(0, Math.ceil((current.readyAt - Date.now()) / 1000));
+      const remaining = Math.ceil(waitRemaining() / 1000);
       const nextTimer = remaining ? `Wait ${remaining} ${remaining === 1 ? "second" : "seconds"}` : "Wait complete";
       if (timer.textContent !== nextTimer) timer.textContent = nextTimer;
       startButton.disabled = busy || !typingComplete || remaining > 0;
@@ -492,6 +509,15 @@
 
     function display(challenge) {
       current = challenge;
+      // The background's monotonic clock has a different time origin. Start a
+      // conservative local countdown when its challenge arrives.
+      const waitMs = challenge.readyMono !== undefined && Number.isSafeInteger(challenge.policy?.waitSeconds) &&
+        challenge.policy.waitSeconds > 0 ? challenge.policy.waitSeconds * 1000 : Math.max(0, challenge.readyAt - Date.now());
+      displayDeadline = performance.now() + waitMs;
+      if (challenge.policy?.enabled) {
+        policyNotice.textContent = `Daily challenge tier ${challenge.policy.tier} · ${challenge.policy.wordCount} words · ${challenge.policy.waitSeconds}s wait.`;
+        policyNotice.hidden = false;
+      }
       wordEnds = [];
       for (let i = 0; i < challenge.prompt.length; i++) {
         if (challenge.prompt[i] === " ") wordEnds.push(i + 1);
@@ -538,6 +564,7 @@
       busy = false;
       continueButton.disabled = false;
       sendButton.disabled = false;
+      if (validChallenge(challenge) && invalidated.has(challenge.id)) return;
       if (!validChallenge(challenge)) {
         showError("Unable to start the challenge. Try again.");
         return;
@@ -563,13 +590,13 @@
 
     cancelButton.addEventListener("click", event => {
       if (!event.isTrusted || busy) return;
-      reset();
+      reset(true, true);
       continueButton.focus();
     });
 
     startButton.addEventListener("click", async event => {
-      if (!event.isTrusted || !available || busy || !typingComplete ||
-          !AntiScrollChallenge.isComplete(current, typedText, Date.now())) return;
+      if (!event.isTrusted || !available || busy || !typingComplete || waitRemaining() > 0 ||
+          !AntiScrollChallenge.matchesText(current, typedText)) return;
       const attempt = generation;
       busy = true;
       input.disabled = true;
@@ -582,6 +609,14 @@
         // A lost or stale challenge must be restarted.
       }
       if (attempt !== generation) return;
+      if (validChallenge(granted?.replacement)) {
+        const replacement = granted.replacement;
+        reset(false);
+        display(replacement);
+        policyNotice.textContent = "The daily browsing limit changed this challenge. Complete the new typing and wait requirements.";
+        policyNotice.hidden = false;
+        return;
+      }
       if (granted === true) {
         reset(false);
         setAvailable(false);
@@ -663,7 +698,7 @@
 
     container.addEventListener("antiscroll-font-ready", measureTrack);
 
-    return Object.freeze({ reset, setAvailable });
+    return Object.freeze({ reset, setAvailable, invalidate });
   }
 
   globalThis.AntiScrollChallengeUI = Object.freeze({ mount });

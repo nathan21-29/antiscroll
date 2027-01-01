@@ -9,6 +9,11 @@ const scripts = Array.from(html.matchAll(/<script\s+defer\s+src="([^"]+)"/g), ma
 const sources = await Promise.all(scripts.map(path => readFile(new URL(path, pageURL), 'utf8')));
 const durationIds = ['graceSeconds', 'waitSeconds', 'browseSeconds'];
 const defaults = { graceSeconds: 180, waitSeconds: 30, browseSeconds: 300, wordCount: 15, diagnostics: false };
+const expansionDefaults = { youtubeEnabled: true, youtubeBrowseSeconds: 300, youtubeDailySeconds: 1800,
+  usageEnabled: true, usageRetentionDays: 90, frictionEnabled: true, frictionLevels: [
+    { wordCount: 15, waitSeconds: 30 }, { wordCount: 25, waitSeconds: 60 },
+    { wordCount: 50, waitSeconds: 120 }, { wordCount: 100, waitSeconds: 180 },
+  ] };
 
 class Field {
   constructor(attributes = {}, focus = () => {}) {
@@ -53,6 +58,9 @@ function harness(storage = {}, initialHash = '') {
   }
   const writes = [];
   const reads = [];
+  const patches = [];
+  let savedSettings = null;
+  let onChanged;
   const links = Array.from(html.matchAll(/<a href="(#[^"]+)"([^>]*)>([\s\S]*?)<\/a>/g), match => {
     const link = new Field();
     link.hash = match[1];
@@ -79,28 +87,42 @@ function harness(storage = {}, initialHash = '') {
     location,
     history: { replaceState: (_, __, hash) => { location.hash = hash; } },
     window: { addEventListener: (type, handler) => windowHandlers.set(type, handler) },
-    browser: { storage: { local: {
+    browser: { runtime: { async sendMessage(message) {
+      if (message.type !== 'antiscroll:settings-update') return storage.sendMessage?.(message) ?? null;
+      const changes = structuredClone(message.changes);
+      patches.push(changes);
+      const settings = structuredClone(context.AntiScrollSettings.normalize({ ...savedSettings, ...changes }));
+      writes.push({ settings });
+      await storage.set?.({ settings });
+      savedSettings = settings;
+      return { settings };
+    } }, storage: { onChanged: { addListener(listener) { onChanged = listener; } }, local: {
       async get(key) {
         reads.push(key);
-        return storage.get ? storage.get() : {};
-      },
-      async set(data) {
-        // Normalize into the test realm to compare the actual storage payload.
-        writes.push(structuredClone(data));
-        return storage.set?.(data);
+        const result = storage.get ? storage.get() : {};
+        savedSettings = result.settings;
+        return result;
       },
     } } },
   });
-  for (const source of sources) vm.runInContext(source, context);
+  for (const [index, source] of sources.entries()) {
+    // The independent theme widget uses a real DOM and has separate tests.
+    if (scripts[index] !== 'theme.js') vm.runInContext(source, context);
+  }
   const field = id => nodes.get(id);
   return {
-    field, writes, reads,
+    field, writes, reads, patches,
+    externalSettings(settings) {
+      savedSettings = settings;
+      onChanged({ settings: { newValue: settings } }, 'local');
+    },
     selectedSections: () => links.filter(link => link.getAttribute('aria-current') === 'location').map(link => link.hash),
     visibleSections: () => links.filter(link => !field(link.hash.slice(1)).hidden).map(link => link.hash),
     navigate(hash) {
       location.hash = hash;
       windowHandlers.get('hashchange')();
     },
+    refocus: () => windowHandlers.get('focus')(),
     focused: () => focused,
     values: () => ({
       ...Object.fromEntries(durationIds.map(id => [id, field(id).valueAsNumber])),
@@ -121,7 +143,7 @@ function harness(storage = {}, initialHash = '') {
 }
 
 test('the options page loads its shared validator first and labels the controls and status', () => {
-  assert.deepEqual(scripts, ['../shared/settings.js', 'options.js']);
+  assert.deepEqual(scripts, ['../shared/settings.js', '../shared/friction.js', '../shared/themes.js', 'theme.js', 'options.js']);
   for (const id of [...durationIds, 'wordCount', 'diagnostics']) {
     assert.match(html, new RegExp(`<label[^>]*for="${id}"`));
     const field = html.match(new RegExp(`<(?:input|select)\\b[^>]*id="${id}"[^>]*>`))?.[0];
@@ -257,7 +279,7 @@ test('saving accepts both duration boundaries, a changed word count, and local d
   ui.input('wordCount', 25);
   await ui.submit();
   assert.deepEqual(ui.writes, [{ settings: { graceSeconds: 1, waitSeconds: 3600,
-    browseSeconds: 120, wordCount: 25, diagnostics: true } }]);
+    browseSeconds: 120, wordCount: 25, diagnostics: true, ...expansionDefaults } }]);
   assert.equal(ui.field('controls').disabled, false);
   assert.equal(ui.field('status').textContent, 'Settings saved.');
   assert.equal(ui.field('status').classList.contains('error'), false);
@@ -289,4 +311,120 @@ test('a failed load announces a reload error and leaves the form disabled', asyn
   assert.equal(ui.field('status').classList.contains('error'), true);
   await ui.submit();
   assert.deepEqual(ui.writes, []);
+});
+
+test('YouTube and adaptive friction settings validate and preserve all expansion values', async () => {
+  const ui = harness();
+  await ui.ready();
+  assert.equal(ui.field('youtubeEnabled').checked, true);
+  assert.equal(ui.field('youtubeDailySeconds').valueAsNumber, 1800);
+  assert.equal(ui.field('frictionEnabled').checked, true);
+  assert.equal(ui.field('frictionWords4').value, '100');
+  ui.input('youtubeDailySeconds', 86401);
+  await ui.submit();
+  assert.equal(ui.focused(), 'youtubeDailySeconds');
+  ui.input('youtubeDailySeconds', 600);
+  ui.input('frictionWait3', 5);
+  await ui.submit();
+  assert.equal(ui.focused(), 'frictionWait3');
+  ui.input('frictionWait3', 150);
+  ui.field('usageEnabled').checked = false;
+  ui.input('usageRetentionDays', 30);
+  await ui.submit();
+  assert.equal(ui.writes[0].settings.youtubeDailySeconds, 600);
+  assert.equal(ui.writes[0].settings.frictionLevels[2].waitSeconds, 150);
+  assert.equal(ui.writes[0].settings.usageEnabled, false);
+  assert.equal(ui.writes[0].settings.usageRetentionDays, 30);
+});
+
+test('reset tiers corrects validation feedback without saving unrelated settings', async () => {
+  const ui = harness({}, '#usage-section');
+  await ui.ready();
+  ui.input('frictionWait3', 1);
+  await ui.submit();
+  assert.deepEqual(ui.visibleSections(), ['#friction-section']);
+  assert.equal(ui.field('frictionWait3').getAttribute('aria-invalid'), 'true');
+  ui.field('friction-reset').dispatch('click');
+  assert.equal(ui.field('frictionWait3').valueAsNumber, 120);
+  assert.equal(ui.field('frictionWait3').getAttribute('aria-invalid'), null);
+  assert.equal(ui.field('status').textContent, '');
+  assert.deepEqual(ui.writes, []);
+  ui.input('usageRetentionDays', 8);
+  await ui.submit();
+  assert.equal(ui.focused(), 'usageRetentionDays');
+  assert.deepEqual(ui.visibleSections(), ['#usage-section']);
+});
+
+test('a delayed policy refresh cannot overwrite a newer override and budget snapshot', async () => {
+  let releaseFirst;
+  let requests = 0;
+  const ui = harness({ sendMessage: ({ type }) => {
+    if (type === 'antiscroll:youtube-budget') return { remainingMs: 3000 };
+    requests++;
+    if (requests === 1) return new Promise(resolve => { releaseFirst = resolve; });
+    return { count: 2 };
+  } });
+  await ui.ready();
+  await ui.refocus();
+  assert.match(ui.field('friction-preview').textContent, /2 completed today.*50 words and 120 seconds/);
+  assert.match(ui.field('youtube-budget-status').textContent, /3 seconds/);
+  releaseFirst({ count: 0 });
+  await ui.ready();
+  assert.match(ui.field('friction-preview').textContent, /2 completed today.*50 words and 120 seconds/);
+});
+
+test('settings updates from another tab preserve local edits and cannot be overwritten by a stale save', async () => {
+  const ui = harness();
+  await ui.ready();
+  ui.input('graceSeconds', 90);
+  ui.externalSettings({ ...defaults, ...expansionDefaults, youtubeEnabled: false, usageEnabled: false });
+  assert.equal(ui.field('youtubeEnabled').checked, false);
+  assert.equal(ui.field('usageEnabled').checked, false);
+  assert.equal(ui.field('graceSeconds').valueAsNumber, 90);
+  await ui.submit();
+  assert.deepEqual(ui.patches, [{ graceSeconds: 90 }]);
+  assert.equal(ui.writes[0].settings.youtubeEnabled, false);
+  assert.equal(ui.writes[0].settings.usageEnabled, false);
+});
+
+test('background serializes settings patches and rejects content-page senders', async () => {
+  const source = await readFile(new URL('../background.js', import.meta.url), 'utf8');
+  const settingsSource = await readFile(new URL('../shared/settings.js', import.meta.url), 'utf8');
+  const listeners = [];
+  const sender = { id: 'antiscroll@local', url: 'moz-extension://test/options/index.html#usage-section' };
+  let current = null, release, fail = false;
+  const context = vm.createContext({
+    browser: {
+      runtime: { id: sender.id, getURL: path => `moz-extension://test/${path}`, onMessage: { addListener: fn => listeners.push(fn) } },
+      browserAction: { onClicked: { addListener() {} } },
+      webRequest: {},
+      storage: { local: {
+        async get() { return { settings: current }; },
+        async set({ settings }) {
+          if (fail) throw new Error('storage unavailable');
+          if (!current) await new Promise(resolve => { release = resolve; });
+          current = structuredClone(settings);
+        },
+      } },
+    },
+    AntiScrollGraphQL: { observe() {} }, AntiScrollUnread: { classifyGraphQL() {} },
+  });
+  vm.runInContext(settingsSource, context);
+  vm.runInContext(source, context);
+  const edit = (changes, from = sender) => listeners[0]({ type: 'antiscroll:settings-update', changes }, from);
+  assert.equal(edit({ youtubeEnabled: false }, { ...sender, url: 'https://www.youtube.com/' }), undefined);
+  const a = edit({ youtubeEnabled: false, ignored: 'field' });
+  const b = edit({ graceSeconds: 80, usageEnabled: false });
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  await Promise.all([a, b]);
+  assert.equal(current.youtubeEnabled, false);
+  assert.equal(current.usageEnabled, false);
+  assert.equal(current.graceSeconds, 80);
+  assert.equal(Object.hasOwn(current, 'ignored'), false);
+  fail = true;
+  await assert.rejects(edit({ graceSeconds: 81 }), /storage unavailable/);
+  fail = false;
+  await edit({ graceSeconds: 82 });
+  assert.equal(current.graceSeconds, 82);
 });

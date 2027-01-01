@@ -286,6 +286,7 @@ test('background forwards only to the originating tab and documentId', async () 
     AntiScrollUnread: { classifyGraphQL() {} },
     browser: {
       browserAction: { onClicked: { addListener() {} } },
+      runtime: { onMessage: { addListener() {} } },
       webRequest: {},
       tabs: {
         sendMessage(tabId, message, options) {

@@ -7,6 +7,9 @@
   <link rel="icon" type="image/svg+xml" href="../assets/lock.svg">
   <link rel="stylesheet" href="styles.css">
   <script defer src="../shared/settings.js"></script>
+  <script defer src="../shared/friction.js"></script>
+  <script defer src="../shared/themes.js"></script>
+  <script defer src="theme.js"></script>
   <script defer src="options.js"></script>
 </head>
 <body>
@@ -27,6 +30,22 @@
         <a href="#diagnostics-section">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg>
           Diagnostics
+        </a>
+        <a href="#youtube-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"></rect><path d="m10 9 5 3-5 3z"></path></svg>
+          YouTube
+        </a>
+        <a href="#friction-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h5v-5h5V9h6M16 5h4v4"></path></svg>
+          Adaptive friction
+        </a>
+        <a href="#theme-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 0 0 18h1a2 2 0 0 0 1-4c-1-1 0-3 2-3h2a3 3 0 0 0 3-3 9 9 0 0 0-9-8Z"></path><path d="M7 10h.01M11 7h.01M16 8h.01"></path></svg>
+          Theme
+        </a>
+        <a href="#usage-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 15v-4m5 4V7m5 8v-6"></path></svg>
+          Usage and privacy
         </a>
       </nav>
     </aside>
@@ -103,10 +122,84 @@
               </div>
             </section>
 
+            <section id="youtube-section" hidden aria-labelledby="youtube-heading" tabindex="-1">
+              <h2 id="youtube-heading" class="visually-hidden">YouTube</h2>
+              <div class="settings-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="youtubeEnabled">Intentional YouTube viewing</label>
+                    <p id="youtube-description">Search and explicitly selected videos remain available. Unrestricted browsing requires the override.</p>
+                  </div>
+                  <input id="youtubeEnabled" name="youtubeEnabled" type="checkbox" aria-describedby="youtube-description">
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="youtubeBrowseSeconds">YouTube browsing window</label>
+                    <p id="youtube-browse-description">Maximum elapsed time for one unrestricted session.</p>
+                  </div>
+                  <div class="duration"><input id="youtubeBrowseSeconds" name="youtubeBrowseSeconds" type="number" step="1" required aria-describedby="durationHelp youtube-browse-description"><span aria-hidden="true">seconds</span></div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="youtubeDailySeconds">Daily recreational allowance</label>
+                    <p id="youtube-daily-description">Total elapsed unrestricted access per local day. Search and single-video access do not consume this allowance. Enter 1–86,400 seconds.</p>
+                  </div>
+                  <div class="duration"><input id="youtubeDailySeconds" name="youtubeDailySeconds" type="number" min="1" max="86400" step="1" required aria-describedby="youtube-daily-description"><span aria-hidden="true">seconds</span></div>
+                </div>
+              </div>
+              <p id="youtube-budget-status" class="duration-help" aria-live="polite"></p>
+            </section>
+
+            <section id="friction-section" hidden aria-labelledby="friction-heading" tabindex="-1">
+              <h2 id="friction-heading" class="visually-hidden">Adaptive friction</h2>
+              <div class="settings-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="frictionEnabled">Escalate repeated browsing overrides</label>
+                    <p id="friction-description">Instagram and YouTube share the daily override count. Stronger base settings still apply, and messaging and intentional videos are excluded.</p>
+                  </div>
+                  <input id="frictionEnabled" name="frictionEnabled" type="checkbox" aria-describedby="friction-description">
+                </div>
+                <div class="setting-row"><div class="setting-copy"><label for="frictionWords1">First override</label><p><label for="frictionWait1">Minimum wait (seconds)</label></p></div><select id="frictionWords1" aria-describedby="friction-description"></select><input id="frictionWait1" type="number" step="1" aria-describedby="durationHelp" required></div>
+                <div class="setting-row"><div class="setting-copy"><label for="frictionWords2">Second override</label><p><label for="frictionWait2">Minimum wait (seconds)</label></p></div><select id="frictionWords2" aria-describedby="friction-description"></select><input id="frictionWait2" type="number" step="1" aria-describedby="durationHelp" required></div>
+                <div class="setting-row"><div class="setting-copy"><label for="frictionWords3">Third override</label><p><label for="frictionWait3">Minimum wait (seconds)</label></p></div><select id="frictionWords3" aria-describedby="friction-description"></select><input id="frictionWait3" type="number" step="1" aria-describedby="durationHelp" required></div>
+                <div class="setting-row"><div class="setting-copy"><label for="frictionWords4">Fourth and later</label><p><label for="frictionWait4">Minimum wait (seconds)</label></p></div><select id="frictionWords4" aria-describedby="friction-description"></select><input id="frictionWait4" type="number" step="1" aria-describedby="durationHelp" required></div>
+              </div>
+              <p id="friction-preview" class="duration-help" aria-live="polite"></p>
+              <button id="friction-reset" type="button">Restore default tiers</button>
+            </section>
+
+            <section id="theme-section" hidden aria-labelledby="theme-heading" tabindex="-1">
+              <h2 id="theme-heading" class="visually-hidden">Theme</h2>
+              <div id="theme-settings"></div>
+            </section>
+
+            <section id="usage-section" hidden aria-labelledby="usage-heading" tabindex="-1">
+              <h2 id="usage-heading" class="visually-hidden">Usage and privacy</h2>
+              <div class="settings-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="usageEnabled">Collect local usage statistics</label>
+                    <p id="usage-description">Keep daily aggregate time and intentional decisions on this device. Private windows are excluded.</p>
+                  </div>
+                  <input id="usageEnabled" name="usageEnabled" type="checkbox" aria-describedby="usage-description">
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="usageRetentionDays">Statistics retention</label>
+                    <p id="retention-description">Older daily aggregate records are deleted automatically.</p>
+                  </div>
+                  <select id="usageRetentionDays" name="usageRetentionDays" aria-describedby="retention-description"></select>
+                </div>
+              </div>
+              <p class="duration-help">Daily budget and friction counters are maintained separately for access enforcement.</p>
+              <a class="dashboard-link" href="../dashboard/index.html">Open usage dashboard</a>
+            </section>
+
             <p id="durationHelp" class="duration-help"></p>
           </div>
           <div class="actions">
-            <p>Changes apply to the next access window or challenge.</p>
+            <p>Friction settings apply to new challenges. Theme changes apply immediately.</p>
             <div class="save-area">
               <button type="submit">Save settings</button>
             </div>

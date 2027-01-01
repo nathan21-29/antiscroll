@@ -207,6 +207,7 @@
     uniform vec4 stroke2;
     uniform vec3 strokeWeights;
     varying float opacity;
+    varying float halo;
     varying highp vec2 pointCenter;
     varying highp float pointRadius;
     vec2 scatter(vec2 point, vec4 stroke, float weight) {
@@ -240,16 +241,20 @@
       pointRadius = max(${minPointRadius}, pixelRatio * appearance.y * (1.0 + (p.z + 1.0) * 0.28) * 0.5);
       gl_PointSize = pointRadius * 2.0 + 2.0;
       opacity = appearance.x * (0.26 + 0.74 * smoothstep(-0.85, 0.8, p.z));
+      halo = step(1.06, length(position));
     }`;
   const fragmentSource = `
     precision highp float;
+    uniform vec3 particleColor;
+    uniform vec3 ambientColor;
     varying float opacity;
+    varying float halo;
     varying highp vec2 pointCenter;
     varying highp float pointRadius;
     void main() {
       float d = length(gl_FragCoord.xy - pointCenter);
       float alpha = (1.0 - smoothstep(pointRadius - 0.55, pointRadius + 0.55, d)) * opacity;
-      gl_FragColor = vec4(0.941, 0.827, 0.788, alpha);
+      gl_FragColor = vec4(mix(particleColor, ambientColor, halo), alpha);
     }`;
 
   function createWebGL(canvas, points, strokeViews) {
@@ -295,12 +300,18 @@
       const canvasHalfSize = gl.getUniformLocation(program, "canvasHalfSize");
       const strokes = ["stroke0", "stroke1", "stroke2"].map(name => gl.getUniformLocation(program, name));
       const weights = gl.getUniformLocation(program, "strokeWeights");
+      const particleColor = gl.getUniformLocation(program, "particleColor");
+      const ambientColor = gl.getUniformLocation(program, "ambientColor");
       let hadStrokes = false;
       let uploadedRevision = -1;
       gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.clearColor(0, 0, 0, 0);
       return {
+        setPalette(rgb, ambient) {
+          gl.uniform3f(particleColor, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255);
+          gl.uniform3f(ambientColor, ambient[0] / 255, ambient[1] / 255, ambient[2] / 255);
+        },
         resize(size, pixelRatio) {
           canvas.width = canvas.height = size;
           gl.viewport(0, 0, size, size);
@@ -341,18 +352,21 @@
     if (!context) return null;
     const projected = new Float32Array(particleCount * 3);
     const bins = 8;
-    const heads = new Int32Array(bins);
+    const heads = new Int32Array(bins * 2);
     const next = new Int32Array(particleCount);
     const segmentX = new Float64Array(strokeCount);
     const segmentY = new Float64Array(strokeCount);
     const inverseLength = new Float64Array(strokeCount);
     const bounds = new Float64Array(strokeCount * 4);
     const activeSegments = new Int32Array(strokeCount);
-    const colors = Array.from({ length: bins }, (_, bin) =>
-      `rgba(240,211,201,${0.04 + bin * 0.105})`);
+    let colors;
     let size = 0;
     let ratio = 1;
     return {
+      setPalette(rgb, ambient) {
+        colors = Array.from({ length: bins * 2 }, (_, bin) =>
+          `rgba(${(bin < bins ? rgb : ambient).join(",")},${0.04 + (bin % bins) * 0.105})`);
+      },
       resize(nextSize, nextRatio) {
         size = canvas.width = canvas.height = nextSize;
         ratio = nextRatio;
@@ -425,11 +439,11 @@
           const level = (depth + 0.85) / 1.65;
           const clampedLevel = level < 0 ? 0 : level > 1 ? 1 : level;
           const brightness = points[i + 3] * (0.26 + 0.74 * clampedLevel * clampedLevel * (3 - 2 * clampedLevel));
-          const bin = Math.min(bins - 1, Math.floor(brightness * bins));
+          const bin = Math.min(bins - 1, Math.floor(brightness * bins)) + (p >= haloStart ? bins : 0);
           next[p] = heads[bin];
           heads[bin] = p;
         }
-        for (let bin = 0; bin < bins; bin++) {
+        for (let bin = 0; bin < bins * 2; bin++) {
           context.fillStyle = colors[bin];
           context.beginPath();
           for (let p = heads[bin]; p !== -1; p = next[p]) {
@@ -454,12 +468,14 @@
     };
   }
 
-  function mount(modal, glow) {
+  function mount(modal, glow, isOpen = () => modal.open) {
     const glowStyle = glow.style;
     let x = 0, y = 0, targetX = 0, targetY = 0;
     let frame = null, idle = null, previousTime = null, budget = null;
     let elapsedRotation = 0, renderer = null, canvas = null, points = null;
     let fallbackRequired = false;
+    let particleRGB = [240, 211, 201];
+    let ambientRGB = [240, 211, 201];
     let canvasSize = 0, canvasRatio = 0;
     let globeWidth = 0;
     const paths = new Float32Array(strokeCount * 4);
@@ -475,7 +491,7 @@
     let active = false, positioned = false, needsDraw = true;
 
     function visible() {
-      return active && modal.open && !document.hidden;
+      return active && isOpen() && !document.hidden;
     }
 
     function writePosition() {
@@ -591,6 +607,7 @@
       if (canvas) canvas.remove();
       canvas = next;
       renderer = nextRenderer;
+      renderer.setPalette(particleRGB, ambientRGB);
       canvasSize = canvasRatio = 0;
       budget = createDrawBudget(renderer.fallback);
       glow.append(canvas);
@@ -635,7 +652,7 @@
     }
 
     function activate() {
-      if (!modal.open || document.hidden) return;
+      if (!isOpen() || document.hidden) return;
       active = true;
       if (renderer) {
         resizeCanvas();
@@ -704,7 +721,7 @@
     // The gate resets explicitly before reveal. Also handle a native close
     // while allowing a dialog that has already been reopened to keep running.
     modal.addEventListener("close", () => {
-      if (!modal.open) reset();
+      if (!isOpen()) reset();
     });
 
     document.addEventListener("visibilitychange", () => {
@@ -721,7 +738,20 @@
         if (renderer) scheduleFrame();
       }
     }, { passive: true });
-    return { activate, reset };
+    function setPalette(color, ambient = color) {
+      const valid = value => typeof value === "string" && /^#[\da-f]{6}$/i.test(value);
+      if (!valid(color) || !valid(ambient)) return;
+      const parse = value => [1, 3, 5].map(index => parseInt(value.slice(index, index + 2), 16));
+      const next = parse(color), nextAmbient = parse(ambient);
+      if (next.every((value, index) => value === particleRGB[index]) &&
+          nextAmbient.every((value, index) => value === ambientRGB[index])) return;
+      particleRGB = next;
+      ambientRGB = nextAmbient;
+      renderer?.setPalette(particleRGB, ambientRGB);
+      needsDraw = true;
+      if (visible()) scheduleFrame();
+    }
+    return { activate, reset, setPalette };
   }
 
   globalThis.AntiScrollGlow = Object.freeze({ mount });

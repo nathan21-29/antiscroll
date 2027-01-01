@@ -27,10 +27,10 @@ html > #antiscroll-gate {
   place-items: center !important;
   overflow: auto !important;
   overscroll-behavior: contain !important;
-  background: #000000 !important;
-  color: #f8f5f4 !important;
-  color-scheme: dark !important;
-  font: 16px/1.5 system-ui, sans-serif !important;
+  background: var(--as-bg, #000000) !important;
+  color: var(--as-text, #f8f5f4) !important;
+  color-scheme: var(--as-color-scheme, dark) !important;
+  font: 400 16px/1.5 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif !important;
 }
 
 html[data-antiscroll-visible="true"] > #antiscroll-gate {

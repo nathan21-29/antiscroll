@@ -14,7 +14,9 @@ test('gate assets run at document_start on top-level Instagram pages', () => {
   assert.equal(content.css_origin, 'user');
   assert.ok(content.css?.includes('content/styles.css'), 'fail-closed CSS loads with the gate');
   assert.deepEqual(content.js, [
+    'shared/themes.js',
     'content/glow.js',
+    'content/pause-appearance.js',
     'content/gate.js',
     'content/countdown.js',
     'content/detection.js',
@@ -25,6 +27,7 @@ test('gate assets run at document_start on top-level Instagram pages', () => {
     'content/send-activity.js',
     'shared/challenge.js',
     'content/challenge.js',
+    'content/usage.js',
     'content/controller.js',
   ]);
   assert.deepEqual(content.matches, [
@@ -33,10 +36,13 @@ test('gate assets run at document_start on top-level Instagram pages', () => {
   ]);
 });
 
-test('host access stays scoped to Instagram and permissions support observation and authorization', () => {
+test('host access stays scoped to Instagram and YouTube, with independent early gates', () => {
   assert.deepEqual(manifest.permissions, [
     'https://www.instagram.com/*',
     'https://instagram.com/*',
+    'https://www.youtube.com/*',
+    'https://youtube.com/*',
+    'https://m.youtube.com/*',
     'webRequest',
     'webRequestBlocking',
     'storage',
@@ -45,9 +51,22 @@ test('host access stays scoped to Instagram and permissions support observation 
   ]);
   assert.equal(manifest.host_permissions, undefined);
   assert.deepEqual(manifest.background.scripts, [
-    'shared/unread.js', 'shared/graphql.js', 'background.js', 'shared/settings.js',
-    'shared/state.js', 'shared/challenge.js', 'authorization.js',
+    'shared/unread.js', 'shared/graphql.js', 'shared/settings.js', 'background.js',
+    'shared/themes.js', 'theme-background.js',
+    'shared/state.js', 'shared/challenge.js', 'shared/friction.js', 'shared/youtube-routes.js',
+    'shared/youtube-budget.js', 'shared/usage.js', 'usage-background.js', 'authorization.js',
+    'youtube-authorization.js',
   ]);
+  const youtube = manifest.content_scripts.find(entry => entry.js.includes('content/youtube-controller.js'));
+  assert.deepEqual(youtube.matches, ['https://www.youtube.com/*', 'https://youtube.com/*', 'https://m.youtube.com/*']);
+  assert.equal(youtube.run_at, 'document_start');
+  assert.equal(youtube.all_frames, false);
+  assert.equal(youtube.css_origin, 'user');
+  assert.deepEqual(youtube.css, ['content/youtube.css']);
+  assert.ok(youtube.js.indexOf('content/glow.js') < youtube.js.indexOf('content/pause-appearance.js'));
+  assert.ok(youtube.js.includes('content/pause-appearance.js'));
+  assert.ok(youtube.js.indexOf('content/pause-appearance.js') < youtube.js.indexOf('content/youtube-gate.js'));
+  assert.ok(!youtube.js.includes('content/controller.js'));
 });
 
 test('settings page is accessible through the extension options', () => {
@@ -75,7 +94,7 @@ test('toolbar click opens the options page without changing observation', async 
   runInNewContext(source, {
     browser: {
       browserAction: { onClicked: { addListener: listener => { click = listener; } } },
-      runtime: { openOptionsPage: () => { opened++; return Promise.resolve(); } },
+      runtime: { openOptionsPage: () => { opened++; return Promise.resolve(); }, onMessage: { addListener() {} } },
       webRequest: {},
     },
     AntiScrollGraphQL: { observe: () => { observing++; } },

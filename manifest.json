@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "AntiScroll",
   "version": "0.1.0",
-  "description": "A lightweight Instagram access gate for Zen Browser.",
+  "description": "Intentional access to Instagram and YouTube for Zen Browser.",
   "icons": {
     "16": "assets/lock.svg",
     "32": "assets/lock.svg",
@@ -16,6 +16,9 @@
   "permissions": [
     "https://www.instagram.com/*",
     "https://instagram.com/*",
+    "https://www.youtube.com/*",
+    "https://youtube.com/*",
+    "https://m.youtube.com/*",
     "webRequest",
     "webRequestBlocking",
     "storage",
@@ -26,11 +29,19 @@
     "scripts": [
       "shared/unread.js",
       "shared/graphql.js",
-      "background.js",
       "shared/settings.js",
+      "background.js",
+      "shared/themes.js",
+      "theme-background.js",
       "shared/state.js",
       "shared/challenge.js",
-      "authorization.js"
+      "shared/friction.js",
+      "shared/youtube-routes.js",
+      "shared/youtube-budget.js",
+      "shared/usage.js",
+      "usage-background.js",
+      "authorization.js",
+      "youtube-authorization.js"
     ]
   },
   "content_scripts": [
@@ -41,7 +52,9 @@
       ],
       "css": ["content/styles.css"],
       "js": [
+        "shared/themes.js",
         "content/glow.js",
+        "content/pause-appearance.js",
         "content/gate.js",
         "content/countdown.js",
         "content/detection.js",
@@ -52,7 +65,28 @@
         "content/send-activity.js",
         "shared/challenge.js",
         "content/challenge.js",
+        "content/usage.js",
         "content/controller.js"
+      ],
+      "css_origin": "user",
+      "all_frames": false,
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "css": ["content/youtube.css"],
+      "js": [
+        "shared/themes.js",
+        "shared/youtube-routes.js",
+        "content/glow.js",
+        "content/pause-appearance.js",
+        "content/youtube-gate.js",
+        "content/usage.js",
+        "content/youtube-controller.js"
       ],
       "css_origin": "user",
       "all_frames": false,

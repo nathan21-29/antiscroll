@@ -63,6 +63,16 @@ test('malformed challenge records cannot be completed', () => {
   }
 });
 
+test('background monotonic wait cannot be shortened or prolonged by wall clock changes', () => {
+  const challenge = createChallenge({ wordCount: 10, waitMs: 30_000, now: 1000, monotonicNow: 42.5 });
+  assert.equal(challenge.readyMono, 30042.5);
+  assert.equal(isComplete(challenge, challenge.prompt, 100_000, 43), false);
+  assert.equal(isComplete(challenge, challenge.prompt, 100_000), false);
+  assert.equal(isComplete(challenge, challenge.prompt, 1001, 30042.49), false);
+  assert.equal(isComplete(challenge, challenge.prompt, 1001, 30042.5), true);
+  assert.throws(() => createChallenge({ wordCount: 10, waitMs: 1000, now: 1000, monotonicNow: NaN }), RangeError);
+});
+
 class FakeNode {
   constructor(tagName, root) {
     this.tagName = tagName;
@@ -141,6 +151,7 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
   const challenges = [];
   let starts = 0;
   let now = 1_000;
+  let monotonic = 0;
   const handlers = {
     start() {
       calls.push(['start']);
@@ -162,6 +173,7 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
     },
     CSSStyleSheet: class { replaceSync() {} },
     Date: { now: () => now },
+    performance: { now: () => monotonic },
     setInterval: callback => { timer = callback; return 1; },
     clearInterval: () => { timer = null; },
   });
@@ -183,7 +195,8 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
     warnings: panel.find(node => node.textContent === 'Typing field is out of focus.'),
     feedback: panel.find(node => node.className === 'challenge-feedback'),
     timerActive: () => timer !== null,
-    advance(value) { now = value; timer?.(); },
+    advance(value) { monotonic += Math.max(0, value - now); now = value; timer?.(); },
+    jumpWall(value) { now = value; timer?.(); },
   };
 }
 
@@ -224,6 +237,20 @@ test('challenge UI requires correct typing, elapsed wait, and an explicit start 
   assert.deepEqual(ui.calls, [['start'], ['submit', ui.challenge.id, correct]]);
   assert.equal(ui.container.hidden, true);
   assert.equal(ui.timerActive(), false);
+});
+
+test('the local countdown uses elapsed time after a wall-clock jump', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  ui.input.value = ui.challenge.prompt;
+  await ui.input.dispatch('input');
+  ui.jumpWall(ui.challenge.readyAt + 5000);
+  assert.equal(ui.startButton.disabled, true);
+  await ui.startButton.dispatch('click');
+  assert.deepEqual(ui.calls, [['start']]);
+  ui.advance(ui.challenge.readyAt + 35_000);
+  assert.equal(ui.startButton.disabled, false);
 });
 
 test('exact completion locks typing while waiting, and cancellation starts a fresh editable challenge', async () => {
@@ -422,6 +449,27 @@ test('hiding a pending challenge cancels its identity and ignores late start res
   assert.equal(ui.container.hidden, true);
   assert.equal(ui.timerActive(), false);
   assert.equal(ui.track.children.length, 0);
+});
+
+test('invalidation is scoped to the challenge identity, including pending responses', async () => {
+  let resolveStart;
+  const ui = createUIHarness({ start: () => new Promise(resolve => { resolveStart = resolve; }) });
+  ui.api.setAvailable(true);
+  const pending = ui.continueButton.dispatch('click');
+  ui.api.invalidate(ui.challenge.id);
+  resolveStart(ui.challenge);
+  await pending;
+  assert.equal(ui.timerActive(), false, 'invalidated pending response is never displayed');
+
+  const next = ui.continueButton.dispatch('click');
+  const replacement = createChallenge({ wordCount: 10, waitMs: 30_000, now: 1000 });
+  resolveStart(replacement);
+  await next;
+  ui.api.invalidate(ui.challenge.id);
+  assert.equal(ui.timerActive(), true, 'an old invalidation cannot reset the new challenge');
+  ui.api.invalidate(replacement.id);
+  assert.equal(ui.timerActive(), false);
+  assert.deepEqual(ui.calls, []);
 });
 
 test('synthetic button clicks and inserted text cannot complete the challenge', async () => {

@@ -2,6 +2,14 @@
 
 A lightweight Firefox extension for Zen Browser that keeps Instagram useful for talking to friends while interrupting habitual scrolling.
 
+## Desktop expansions
+
+The expanded beta also supports intentional YouTube search and explicit single-video access. Unrestricted YouTube browsing has an independent five-minute session window and a configurable 30-minute daily allowance shared across regular containers. Separate container authorization still applies. The allowance accounts for elapsed unrestricted access, while optional usage statistics distinguish foreground use and video playback. Search and intentionally selected single videos are excluded from the recreational allowance.
+
+Adaptive friction shares a regular-profile daily override count across Instagram and YouTube while retaining independent authorization. The four default typing/wait floors are 15 words/30 seconds, 25/60, 50/120 and 100/180. Stronger base settings take precedence. Disable adaptive friction or customize its schedule in settings. Private counters are ephemeral.
+
+Theme presets and a local custom-color editor apply to extension-owned surfaces. Appearance is stored separately from grants and challenge state. The usage dashboard shows local daily aggregates, a seven-day trend, a comparison to the prior week, policy limits and explicit override decisions. Optional statistics can be disabled or cleared separately from policy counters. See [ROADMAP.md](ROADMAP.md) for validation status and pending native-browser controls.
+
 ## Intended behavior
 
 | Situation | Access |
@@ -39,7 +47,7 @@ See [AGENTS.md](AGENTS.md#live-unread-signal-test) for measurements and the exac
 
 For local use, follow [INSTALL.md](INSTALL.md). The remaining authenticated acceptance controls are collected in [LIVE_TESTING.md](LIVE_TESTING.md) for a later session.
 
-AntiScroll is an installable Firefox Manifest V2 extension. Its top-level content script and user-origin stylesheet run at `document_start` to cover Instagram before the feed renders. Permissions are limited to Instagram host access, passive response observation, local storage, alarms and browser navigation events. The stable Gecko ID is `antiscroll@local`.
+AntiScroll is an installable Firefox Manifest V2 extension. Separate top-level content scripts and user-origin stylesheets run at `document_start` on Instagram and YouTube. Permissions are limited to those host origins, passive response observation, local storage, alarms and browser navigation events. The stable Gecko ID is `antiscroll@local`.
 
 The development implementation includes shared DM authorization and deadlines within each Firefox cookie store, guarded inbox and conversation routes, the timed typing challenge and a local settings page. Separate browser containers have independent authorization, and private-window authorization stays in memory. Switching Instagram accounts within the same cookie store has no verified detection marker yet. Unresolved initial unread status enters a single grace-length temporary DM session after three seconds of checking. Unknown status cannot renew that session after it expires. Shared media can open from exact links or from native conversation preview buttons that promptly open an individual media route and a new media viewer. The latter uses the observed Instagram click, route and modal sequence to lock access to that item and still needs authenticated verification. Viewers with no identifiable media route remain gated. The initial global zero marker and native outgoing confirmation within zero-unread conversations still require live validation. Incoming activity while the badge stays empty has no verified production signal yet.
 
@@ -67,7 +75,7 @@ To try the archive locally, extract it to a folder, open `about:debugging#/runti
 
 This is a development beta. Initial global zero-unread readiness is not verified, so unknown status uses a bounded temporary DM-only fallback. Shared-media provenance and message activity resets still need live validation; see the limitations above and the acceptance checklist in [AGENTS.md](AGENTS.md). The synthetic Zen smoke test does not establish authenticated Instagram behavior.
 
-Click **AntiScroll settings** in Zen's extensions menu or pinned toolbar to open settings in a tab. You can also open **Preferences** or **Options** for AntiScroll in `about:addons`. Configure the three durations (whole seconds from 1 to 3,600) and typing length. Settings apply to new access windows and challenges. Optional anonymous diagnostics are off by default and report detector/state timings in the extension console. Settings and authorization metadata stay local; AntiScroll does not transmit collected data. The manifest declares Firefox's `none` data-collection category.
+Click **AntiScroll settings** in Zen's extensions menu or pinned toolbar to open settings in a tab. You can also open **Preferences** or **Options** for AntiScroll in `about:addons`. Configure per-site access durations, typing length, the daily allowance, adaptive friction, themes and usage statistics. Friction applies to new challenges. Usage statistics have a configurable 7-, 30- or 90-day retention period, with 90 days by default. Optional anonymous diagnostics are off by default and report detector/state timings in the extension console. Settings and authorization metadata stay local; AntiScroll does not transmit collected data. The manifest declares Firefox's `none` data-collection category.
 
 Run the repository checks from the project directory with Node.js installed:
 

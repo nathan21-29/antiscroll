@@ -1,6 +1,7 @@
 (() => {
   "use strict";
 
+  const appearance = AntiScrollPauseAppearance;
   const visibleAttribute = "data-antiscroll-visible";
   const checkingMessage = "Waiting for Instagram to report unread messages.";
   const headings = Object.freeze({
@@ -18,144 +19,12 @@
   let status;
   let recovery;
   let recoveryAction = null;
-  let fontRequested = false;
   let phase = "checking";
   let message = checkingMessage;
   let returnFocus = null;
+  let leaveAction = null;
+  let leaving = false;
   const ownedInert = new Set();
-
-  function lavaElement(tag, attributes = {}) {
-    const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
-    return element;
-  }
-
-  function createLavaDefinitions() {
-    const defs = lavaElement("defs");
-    // Blur and amplify alpha to join nearby opaque ellipses into liquid shapes.
-    // A final Gaussian blur softens the joined silhouette. Give the filter
-    // viewport-relative bounds so moving groups never clip to their old boxes.
-    const filter = lavaElement("filter", {
-      id: "antiscroll-lava-goo", filterUnits: "userSpaceOnUse",
-      x: "-15%", y: "-20%", width: "130%", height: "140%",
-      "color-interpolation-filters": "sRGB",
-    });
-    filter.append(
-      lavaElement("feGaussianBlur", { in: "SourceGraphic", stdDeviation: "20", result: "spread" }),
-      lavaElement("feColorMatrix", {
-        in: "spread", type: "matrix",
-        values: "1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 17 -6.5",
-        result: "joined",
-      }),
-      lavaElement("feBlend", { in: "joined", in2: "SourceGraphic", mode: "normal", result: "liquid" }),
-      lavaElement("feGaussianBlur", { in: "liquid", stdDeviation: "15" }),
-    );
-    defs.append(filter);
-    const gradient = lavaElement("radialGradient", {
-      id: "antiscroll-lava-color", cx: "37%", cy: "31%", r: "76%",
-    });
-    gradient.append(
-      lavaElement("stop", { offset: "0%", "stop-color": "#444444" }),
-      lavaElement("stop", { offset: "58%", "stop-color": "#888888" }),
-      lavaElement("stop", { offset: "100%", "stop-color": "#ffffff" }),
-    );
-    defs.append(gradient);
-    return defs;
-  }
-
-  function randomBetween(min, max) {
-    return min + Math.random() * (max - min);
-  }
-
-  function lavaPoint(angle, radius) {
-    return { x: 50 + Math.cos(angle) * radius, y: 50 + Math.sin(angle) * radius, angle };
-  }
-
-  function randomLavaAnchor(anchors, minRadius, maxRadius) {
-    // The outer part of the viewport provides negative space around the text.
-    // A few retries discourage identical placements without fixing any slots.
-    let anchor;
-    for (let attempt = 0; attempt < 12; attempt++) {
-      anchor = lavaPoint(randomBetween(0, Math.PI * 2), randomBetween(minRadius, maxRadius));
-      if (anchors.every(other => Math.hypot(anchor.x - other.x, anchor.y - other.y) >= 20)) break;
-    }
-    return anchor;
-  }
-
-  function setLavaMotion(element, path, duration, delay) {
-    const [anchor, rise, drift, returning] = path;
-    const properties = {
-      "--anchor-x": `${anchor.x}%`, "--anchor-y": `${anchor.y}%`,
-      "--rise-x": `${rise.x - anchor.x}vw`, "--rise-y": `${rise.y - anchor.y}vh`,
-      "--drift-x": `${drift.x - anchor.x}vw`, "--drift-y": `${drift.y - anchor.y}vh`,
-      "--return-x": `${returning.x - anchor.x}vw`, "--return-y": `${returning.y - anchor.y}vh`,
-      "--angle": `${randomBetween(-48, 48)}deg`,
-      "--duration": `${duration}s`, "--delay": `${delay}s`,
-    };
-    for (const [property, value] of Object.entries(properties)) element.style.setProperty(property, value);
-  }
-
-  function createLavaBlob(path, width, height, duration, delay, satellite) {
-    const [anchor] = path;
-    const blob = lavaElement("ellipse", {
-      class: `lava-blob ${satellite ? "lava-satellite" : "lava-main"}`,
-      cx: `${anchor.x}%`, cy: `${anchor.y}%`,
-      rx: `${width / 2}%`, ry: `${height / 2}%`,
-      fill: "url(#antiscroll-lava-color)",
-    });
-    blob.style.setProperty("--blob-width", `${width}%`);
-    blob.style.setProperty("--blob-height", `${height}%`);
-    setLavaMotion(blob, path, duration, delay);
-    return blob;
-  }
-
-  function createLavaField() {
-    const field = document.createElement("div");
-    field.className = "lava-field";
-    const liquid = lavaElement("svg", { class: "lava-liquid", "aria-hidden": "true" });
-    const plasma = lavaElement("g", { class: "lava-plasma", filter: "url(#antiscroll-lava-goo)" });
-    liquid.append(createLavaDefinitions(), plasma);
-    field.append(liquid);
-    const count = Math.floor(randomBetween(2, 5));
-    const anchors = [];
-    for (let index = 0; index < count; index++) {
-      const cluster = lavaElement("g", { class: "lava-cluster" });
-      plasma.append(cluster);
-      const minRadius = 29;
-      const maxRadius = 43;
-      const anchor = randomLavaAnchor(anchors, minRadius, maxRadius);
-      anchors.push(anchor);
-      const direction = Math.random() < .5 ? -1 : 1;
-      const arc = direction * randomBetween(.55, 1.25);
-      const path = [anchor, ...[.3, 1, .65].map(fraction =>
-        lavaPoint(anchor.angle + arc * fraction, randomBetween(minRadius, maxRadius)))];
-      const width = randomBetween(30, 40) - count * 3;
-      const height = randomBetween(35, 51) - count * 3;
-      const duration = randomBetween(24, 38);
-      const delay = -randomBetween(0, duration);
-      setLavaMotion(cluster, path, duration, delay);
-      const localPath = path.map(() => anchor);
-      cluster.append(createLavaBlob(localPath, width, height, duration, delay, false));
-
-      // Smaller drops travel alongside the main body, moving through its edge
-      // and out again so the alpha filter continuously changes the silhouette.
-      const companions = Math.floor(randomBetween(1, 3));
-      for (let drop = 0; drop < companions; drop++) {
-        const side = Math.random() < .5 ? -1 : 1;
-        const angle = anchor.angle + side * randomBetween(1, 2.1);
-        const swing = randomBetween(-.9, .9);
-        const distances = [randomBetween(.14, .30), randomBetween(.90, 1.22),
-          randomBetween(.12, .35), randomBetween(.47, .84)];
-        const dropPath = localPath.map((point, step) => ({
-          x: point.x + Math.cos(angle + swing * step) * width * distances[step],
-          y: point.y + Math.sin(angle + swing * step) * height * distances[step],
-        }));
-        const size = randomBetween(.30, .55);
-        cluster.append(createLavaBlob(dropPath, width * size, height * size, duration, delay, true));
-      }
-    }
-    return field;
-  }
 
   function createGate() {
     host = document.createElement("div");
@@ -194,9 +63,9 @@
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(`
       dialog {
-        --accent: #f0d3c9;
-        --muted: #b9aaa6;
-        --surface: #332f2e;
+        --accent: var(--as-accent, #f0d3c9);
+        --muted: var(--as-muted-text, #b9aaa6);
+        --surface: var(--as-raised, #332f2e);
         position: fixed;
         inset: 0;
         width: auto;
@@ -209,9 +78,10 @@
         overflow: auto;
         overflow-x: clip;
         overscroll-behavior: contain;
-        background: inherit;
-        color: inherit;
-        font: 400 1rem/1.5 'AntiScroll Montserrat', Montserrat, system-ui, sans-serif;
+        background: var(--as-bg, #000);
+        color: var(--as-text, #f8f5f4);
+        color-scheme: var(--as-color-scheme, dark);
+        font: 400 1rem/1.5 ${appearance.fontFamily};
         -moz-osx-font-smoothing: grayscale;
         user-select: none;
       }
@@ -221,109 +91,7 @@
         place-items: center;
       }
       dialog::backdrop { background: transparent; }
-      .glow-viewport {
-        position: fixed;
-        inset: 0;
-        z-index: 0;
-        overflow: clip;
-        pointer-events: none;
-      }
-      /* The liquid filter joins drifting drops. The entire result is
-         softened behind the separately rendered particle globe. */
-      .lava-field {
-        position: absolute;
-        inset: 0;
-        z-index: 0;
-        overflow: clip;
-        pointer-events: none;
-        background: #000;
-        --lava-reading-shade: radial-gradient(ellipse 58% 48% at 50% 51%,
-          rgb(0 0 0 / 86%), rgb(0 0 0 / 70%) 42%, transparent 100%);
-        --lava-top-shade: linear-gradient(to bottom, rgb(0 0 0 / 50%), transparent 18%);
-      }
-      .lava-field::after {
-        content: "";
-        position: absolute;
-        inset: 0;
-        background: var(--lava-reading-shade), var(--lava-top-shade);
-      }
-      dialog:has(.challenge-active) .lava-field::after {
-        background:
-          radial-gradient(ellipse 55% 47% at 7% 30%, rgb(0 0 0 / 78%), rgb(0 0 0 / 62%) 43%, transparent 100%),
-          var(--lava-reading-shade), var(--lava-top-shade);
-      }
-      .lava-liquid {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-        overflow: visible;
-      }
-      .lava-plasma {
-        opacity: .28;
-      }
-      .lava-blob {
-        rx: calc(var(--blob-width) * .5);
-        ry: calc(var(--blob-height) * .5);
-        transform-box: fill-box;
-        transform-origin: center;
-      }
-      dialog[open] .lava-blob {
-        animation: lava-drift var(--duration) var(--delay) ease-in-out infinite;
-      }
-      dialog[open] .lava-cluster {
-        animation: lava-travel var(--duration) var(--delay) ease-in-out infinite;
-      }
-      @keyframes lava-travel {
-        0%, 100% { transform: translate(0, 0); }
-        27% { transform: translate(var(--rise-x), var(--rise-y)); }
-        54% { transform: translate(var(--drift-x), var(--drift-y)); }
-        80% { transform: translate(var(--return-x), var(--return-y)); }
-      }
-      @keyframes lava-drift {
-        0%, 100% {
-          transform: translate(0, 0) rotate(var(--angle)) scale(.90, 1.10);
-        }
-        27% {
-          transform: translate(var(--rise-x), var(--rise-y))
-            rotate(calc(var(--angle) + 24deg)) scale(1.14, .86);
-        }
-        54% {
-          transform: translate(var(--drift-x), var(--drift-y))
-            rotate(calc(var(--angle) + 49deg)) scale(.96, 1.16);
-        }
-        80% {
-          transform: translate(var(--return-x), var(--return-y))
-            rotate(calc(var(--angle) + 16deg)) scale(1.06, .96);
-        }
-      }
-      @media (max-aspect-ratio: 1/1) {
-        .lava-field {
-          --lava-reading-shade: radial-gradient(ellipse 115% 36% at 50% 52%,
-            rgb(0 0 0 / 87%), rgb(0 0 0 / 70%) 43%, transparent 100%);
-        }
-        .lava-blob { rx: calc(var(--blob-width) * .75); ry: calc(var(--blob-height) * .4); }
-      }
-      .cursor-glow {
-        position: absolute;
-        z-index: 1;
-        top: 50%;
-        left: 50%;
-        width: min(90vmin, 52rem);
-        aspect-ratio: 1;
-        translate: -50% -50%;
-        background: radial-gradient(circle closest-side,
-          rgb(240 211 201 / 8%), rgb(240 211 201 / 3%) 52%,
-          transparent 100%);
-        will-change: transform;
-      }
-      .particle-globe-layer {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-        pointer-events: none;
-      }
+      ${appearance.backgroundStyles("dialog[open]", "dialog:has(.challenge-active)")}
       section {
         position: relative;
         z-index: 1;
@@ -358,19 +126,19 @@
         line-height: 1.12;
         font-weight: 600;
         letter-spacing: -.045em;
-        text-shadow: 0 2px 12px #000;
+        text-shadow: 0 2px 12px var(--as-shadow, #000);
       }
       p { margin: 0 0 1.75rem; }
-      #gate-status { color: var(--muted); line-height: 1.55; text-shadow: 0 1px 8px #000, 0 0 4px #000; }
+      #gate-status { color: var(--muted); line-height: 1.55; text-shadow: 0 1px 8px var(--as-shadow, #000), 0 0 4px var(--as-shadow, #000); }
       button {
         --rim-x: calc(100% - var(--page-x, 50%));
         --rim-y: calc(100% - var(--page-y, 100%));
-        --glass-tint: rgb(104 72 70 / 40%);
-        --glass-hover: rgb(133 87 83 / 54%);
-        --glass-pressed: rgb(126 81 78 / 68%);
-        --glass-edge: rgb(240 211 201 / 42%);
-        --glass-hover-edge: rgb(240 211 201 / 65%);
-        --glass-pressed-edge: rgb(240 211 201 / 82%);
+        --glass-tint: color-mix(in srgb, var(--as-glass-secondary, #684846) 40%, transparent);
+        --glass-hover: color-mix(in srgb, var(--as-glass-hover, #855753) 54%, transparent);
+        --glass-pressed: color-mix(in srgb, var(--as-glass-pressed, #7e514e) 68%, transparent);
+        --glass-edge: color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 42%, transparent);
+        --glass-hover-edge: color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 65%, transparent);
+        --glass-pressed-edge: color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 82%, transparent);
         max-width: 100%;
         position: relative;
         padding: .7rem 1.1rem;
@@ -378,13 +146,13 @@
         border-radius: .9rem;
         corner-shape: squircle;
         background-color: var(--glass-tint);
-        background-image: linear-gradient(180deg, rgb(255 255 255 / 18%),
-          rgb(255 255 255 / 4%) 48%, transparent 56%, rgb(255 255 255 / 6%));
+        background-image: linear-gradient(180deg, color-mix(in srgb, var(--as-glass-highlight, #fff) 18%, transparent),
+          color-mix(in srgb, var(--as-glass-highlight, #fff) 4%, transparent) 48%, transparent 56%, color-mix(in srgb, var(--as-glass-highlight, #fff) 6%, transparent));
         background-clip: padding-box;
         -webkit-backdrop-filter: blur(8px) saturate(1.2);
         backdrop-filter: blur(8px) saturate(1.2);
-        box-shadow: inset 0 1px 0 rgb(255 255 255 / 24%),
-          inset 0 -1px 0 rgb(255 255 255 / 8%), 0 4px 12px rgb(0 0 0 / 24%);
+        box-shadow: inset 0 1px 0 color-mix(in srgb, var(--as-glass-highlight, #fff) 24%, transparent),
+          inset 0 -1px 0 color-mix(in srgb, var(--as-glass-highlight, #fff) 8%, transparent), 0 4px 12px color-mix(in srgb, var(--as-shadow, #000) 24%, transparent);
         color: var(--accent);
         font: inherit;
         cursor: pointer;
@@ -403,8 +171,8 @@
         border-radius: inherit;
         corner-shape: inherit;
         background: radial-gradient(ellipse 75% 115% at var(--rim-x) var(--rim-y),
-          rgb(255 248 243 / 90%), rgb(255 228 215 / 48%) 30%,
-          rgb(255 219 204 / 14%) 60%, transparent 85%);
+          color-mix(in srgb, var(--as-glass-highlight, #fff) 90%, transparent), color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 48%, transparent) 30%,
+          color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 14%, transparent) 60%, transparent 85%);
         mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
         mask-composite: exclude;
         pointer-events: none;
@@ -419,31 +187,28 @@
         border-color: var(--glass-pressed-edge);
       }
       button.gate-primary, button.challenge-primary {
-        --glass-tint: rgb(240 211 201 / 72%);
-        --glass-hover: rgb(248 227 221 / 84%);
-        --glass-pressed: rgb(225 183 170 / 80%);
-        --glass-edge: rgb(255 231 224 / 66%);
-        --glass-hover-edge: rgb(255 239 235 / 85%);
-        --glass-pressed-edge: rgb(240 211 201 / 90%);
-        color: #1e100e;
+        --glass-tint: color-mix(in srgb, var(--as-glass-primary, #f0d3c9) 72%, transparent);
+        --glass-hover: color-mix(in srgb, var(--as-hover, #f8e3dd) 84%, transparent);
+        --glass-pressed: color-mix(in srgb, var(--as-pressed, #e1b7aa) 80%, transparent);
+        --glass-edge: color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 66%, transparent);
+        --glass-hover-edge: color-mix(in srgb, var(--as-glass-highlight, #fff) 85%, transparent);
+        --glass-pressed-edge: color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 90%, transparent);
+        color: var(--as-on-accent, #1e100e);
         font-weight: 600;
       }
       button:disabled {
-        background-color: rgb(100 72 68 / 30%);
-        border-color: rgb(240 211 201 / 23%);
-        color: #ae9992;
+        background-color: color-mix(in srgb, var(--as-glass-secondary, #684846) 30%, transparent);
+        border-color: color-mix(in srgb, var(--as-glass-rim, #f0d3c9) 23%, transparent);
+        color: var(--as-disabled, #ae9992);
         cursor: default;
       }
       button[hidden] { display: none !important; }
-      :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+      :focus-visible { outline: 2px solid var(--as-focus, var(--accent)); outline-offset: 4px; }
       h1:focus-visible { outline: none; }
       /* The opaque host stays in place while its contents enter. These
          animations follow the portfolio's screen lift, menu stagger and
          logo heartbeat without changing the gate's layout or access timing. */
       @media (prefers-reduced-motion: no-preference) {
-        dialog[open] .glow-viewport {
-          animation: gate-backdrop-in .28s ease-out backwards;
-        }
         dialog[open] .brand, dialog[open] .gate-intro {
           animation: gate-enter .3s ease-out backwards;
         }
@@ -456,17 +221,10 @@
         dialog[open] .antiscroll-challenge:not(.challenge-active) {
           animation: gate-action-enter .3s cubic-bezier(.16, 1, .3, 1) .12s backwards;
         }
-        dialog[open] .particle-globe-layer {
-          animation: gate-heartbeat 1s linear infinite;
-        }
         button {
           transition: background-color .18s ease-out, border-color .18s ease-out,
             color .18s ease-out;
         }
-      }
-      @keyframes gate-backdrop-in {
-        from { opacity: 0; }
-        to { opacity: 1; }
       }
       @keyframes gate-enter {
         from { opacity: 0; translate: 0 var(--gate-lift, .625rem); }
@@ -475,12 +233,6 @@
       @keyframes gate-action-enter {
         from { opacity: 0; translate: -.75rem 0; }
         to { opacity: 1; translate: none; }
-      }
-      @keyframes gate-heartbeat {
-        0%, 100% { transform: scale(1); }
-        72% { transform: scale(1.021); }
-        82% { transform: scale(.9952); }
-        91% { transform: scale(1.0048); }
       }
       @media (max-width: 420px) {
         section { padding-inline: 1rem; }
@@ -556,17 +308,33 @@
         section:has(.challenge-active) .gate-actions { display: flex; }
         section:has(.challenge-active) .gate-actions button { padding: .4rem .55rem; }
       }
+      @media (forced-colors: active) {
+        dialog { background: Canvas; color: CanvasText; }
+        h1, #gate-status { text-shadow: none; }
+        button, button.gate-primary, button.challenge-primary {
+          background: ButtonFace;
+          color: ButtonText;
+          border: 1px solid ButtonText;
+          box-shadow: none;
+        }
+        button::after { display: none; }
+        :focus-visible { outline: 2px solid Highlight; }
+        .antiscroll-challenge .challenge-error,
+        .antiscroll-challenge .challenge-extra { text-decoration: underline wavy !important; }
+        .antiscroll-challenge .challenge-caret {
+          forced-color-adjust: none;
+          background: Highlight;
+        }
+      }
     `);
     shadow.adoptedStyleSheets = [sheet];
 
-    const glowViewport = document.createElement("div");
-    glowViewport.className = "glow-viewport";
-    glowViewport.setAttribute("aria-hidden", "true");
-    const lavaField = createLavaField();
-    const glow = document.createElement("div");
-    glow.className = "cursor-glow";
-    glowViewport.append(lavaField, glow);
-    glowEffect = AntiScrollGlow.mount(modal, glow);
+    const { viewport: glowViewport, effect } = appearance.mountBackground(modal);
+    glowEffect = effect;
+    globalThis.AntiScrollThemes?.subscribe(theme => {
+      globalThis.AntiScrollThemes.apply(host, theme);
+      glowEffect.setPalette(theme.colors.globe, theme.colors.ambient);
+    });
     // Removing the open attribute directly does not dispatch a close event.
     // Observe just this dialog so animation can stop without polling the DOM.
     new MutationObserver(() => {
@@ -595,7 +363,19 @@
     leave.type = "button";
     leave.className = "gate-primary";
     leave.textContent = "Leave Instagram";
-    leave.addEventListener("click", () => location.replace("about:blank"));
+    leave.addEventListener("click", async event => {
+      if (!event.isTrusted || leaving) return;
+      leaving = true;
+      try {
+        if (leaveAction) await Promise.race([
+          Promise.resolve().then(leaveAction),
+          new Promise(resolve => setTimeout(resolve, 500)),
+        ]);
+      } catch {
+        // Leaving must remain available if the background is unavailable.
+      }
+      location.replace("about:blank");
+    });
 
     recovery = document.createElement("button");
     recovery.type = "button";
@@ -615,7 +395,9 @@
     panel.append(intro, actions);
     modal.append(glowViewport, brand, panel);
     shadow.append(modal);
-    void loadGateFont();
+    void appearance.loadFont().then(() => {
+      panel?.querySelector(".antiscroll-challenge")?.dispatchEvent(new Event("antiscroll-font-ready"));
+    });
 
     // Native controls retain their default actions while events from the gate
     // stay out of Instagram's delegated event handlers.
@@ -745,35 +527,14 @@
   // authorization must be reconciled before it becomes visible again.
   window.addEventListener("pagehide", () => cover());
 
-  async function loadGateFont() {
-    if (fontRequested) return;
-    fontRequested = true;
-    try {
-      // Read only the packaged extension asset. Passing bytes to FontFace
-      // avoids a font URL request under the Instagram document's font-src CSP.
-      const response = await fetch(browser.runtime.getURL("assets/montserrat-latin.woff2"));
-      if (!response.ok) return;
-      const bytes = await response.arrayBuffer();
-      const face = new FontFace("AntiScroll Montserrat", bytes, {
-        style: "normal", weight: "400 600", display: "swap",
-      });
-      const loaded = await face.load();
-      document.fonts.add(loaded);
-      panel?.querySelector(".antiscroll-challenge")?.dispatchEvent(new Event("antiscroll-font-ready"));
-    } catch {
-      // The challenge remains usable with the system sans-serif fallback.
-    }
-  }
-
   // Shared only with subsequent content scripts in the extension's isolated
   // world. The authorization and route controller decides when to call reveal.
   function mountChallenge(callbacks) {
     if (!host) createGate();
-    const challenge = AntiScrollChallengeUI.mount(panel, callbacks);
+    leaveAction = typeof callbacks.leave === "function" ? callbacks.leave : null;
     // Font loading may finish before or after the challenge mounts.
     // Its normal measurement path also handles the system-font fallback.
-    void loadGateFont();
-    return challenge;
+    return AntiScrollChallengeUI.mount(panel, callbacks);
   }
 
   function setRecovery(action) {

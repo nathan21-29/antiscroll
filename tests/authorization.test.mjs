@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 const scripts = await Promise.all([
   '../shared/settings.js',
+  '../shared/friction.js',
   '../shared/state.js',
   '../shared/challenge.js',
   '../authorization.js',
@@ -21,6 +22,7 @@ function event() {
 
 function harness({ start = 100_000, storage = {}, failedReads = 0 } = {}) {
   let now = start;
+  let monotonic = 0;
   let timerId = 0;
   const sent = [];
   const timers = new Map();
@@ -29,7 +31,7 @@ function harness({ start = 100_000, storage = {}, failedReads = 0 } = {}) {
   const diagnostics = [];
   let failedWrites = 0;
   const browser = {
-    runtime: { id: 'test-extension', onMessage: event() },
+    runtime: { id: 'test-extension', getURL: path => `moz-extension://test/${path}`, onMessage: event() },
     alarms: {
       onAlarm: event(),
       create(name, info) { alarms.set(name, info.when); },
@@ -67,7 +69,7 @@ function harness({ start = 100_000, storage = {}, failedReads = 0 } = {}) {
   const context = vm.createContext({
     browser, URL, crypto: webcrypto, console: { info: (...args) => diagnostics.push(structuredClone(args)) },
     Date: class extends Date { static now() { return now; } },
-    performance: { timeOrigin: start, now: () => now - start + 0.25 },
+    performance: { timeOrigin: start, now: () => monotonic + 0.25 },
     setTimeout(callback, delay) {
       timers.set(++timerId, { callback, when: now + delay });
       return timerId;
@@ -103,7 +105,8 @@ function harness({ start = 100_000, storage = {}, failedReads = 0 } = {}) {
     await new Promise(resolve => setImmediate(resolve));
   }
 
-  async function advance(to, { fireAlarm = false, fireTimer = false } = {}) {
+  async function advance(to, { fireAlarm = false, fireTimer = false, elapsed = Math.max(0, to - now) } = {}) {
+    monotonic += elapsed;
     now = to;
     if (fireAlarm) {
       for (const [name, deadline] of alarms) {
@@ -125,8 +128,150 @@ function harness({ start = 100_000, storage = {}, failedReads = 0 } = {}) {
   }
 
   return { browser, sent, writes, storage, alarms, request, hello, status, advance, flush, diagnostics,
+    recreation: context.AntiScrollRecreation,
     failWrites(count = 1) { failedWrites = count; } };
 }
+
+test('shared friction serializes grants across sites and rejects stale challenges', async () => {
+  const h = harness();
+  await h.recreation.ready;
+  const policy = h.recreation.policy({ now: 100_000 });
+  const first = await h.recreation.run(() => h.recreation.commit({ now: 100_000, site: 'youtube',
+    challenge: { id: 'yt-1', policy }, writes: { youtubeAuthorization: { deadline: 200_000 } } }));
+  assert.equal(first.ok, true);
+  assert.equal(h.storage.recreationLedger.count, 1);
+  assert.ok(h.writes.some(write => write.recreationLedger?.count === 1 && write.youtubeAuthorization?.deadline === 200_000));
+  await h.hello('zero');
+  const challenge = await h.request('challenge-start');
+  assert.equal(challenge.policy.tier, 2);
+  const other = await h.recreation.run(() => h.recreation.commit({ now: 100_000, site: 'youtube',
+    challenge: { id: 'yt-2', policy: challenge.policy }, writes: { youtubeAuthorization: { deadline: 300_000 } } }));
+  assert.equal(other.ok, true);
+  await h.advance(challenge.readyAt);
+  const response = await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt });
+  assert.equal(response.replacement.policy.tier, 3);
+  assert.equal(response.replacement.wordCount, 50);
+  assert.equal(h.storage.recreationLedger.count, 2);
+  await h.advance(response.replacement.readyAt);
+  assert.equal(await h.request('challenge-submit', { id: response.replacement.id, input: response.replacement.prompt }), true);
+  assert.equal(h.storage.recreationLedger.count, 3);
+  assert.ok(h.writes.some(write => write.recreationLedger?.count === 3 && write.authorizationContexts?.['regular:firefox-default']?.fullDeadline));
+  assert.equal(await h.request('challenge-submit', { id: response.replacement.id, input: response.replacement.prompt }), false);
+  assert.equal(h.storage.recreationLedger.count, 3);
+});
+
+test('cancel, invalid text, failed grant writes and private sessions do not inflate durable count', async () => {
+  const h = harness();
+  await h.hello('zero');
+  const cancelled = await h.request('challenge-start');
+  await h.request('challenge-cancel', { id: cancelled.id, explicit: true });
+  const challenge = await h.request('challenge-start');
+  await h.advance(challenge.readyAt);
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: 'wrong' }), false);
+  h.failWrites();
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), false);
+  assert.equal(h.storage.recreationLedger, undefined);
+  const privatePolicy = h.recreation.policy({ private: true, now: 100_000 });
+  const privateGrant = await h.recreation.run(() => h.recreation.commit({ private: true, now: 100_000,
+    site: 'youtube', challenge: { id: 'private-1', policy: privatePolicy }, writes: { youtubeAuthorization: {} } }));
+  assert.equal(privateGrant.ok, true);
+  assert.equal(h.recreation.policy({ private: true, now: 100_000 }).count, 1);
+  assert.equal(h.recreation.policy({ now: 100_000 }).count, 0);
+  assert.equal(h.storage.recreationLedger, undefined);
+  h.recreation.clearPrivate();
+  assert.equal(h.recreation.policy({ private: true, now: 100_000 }).count, 0);
+});
+
+test('Instagram challenge requires actual elapsed time even if the wall clock jumps forward', async () => {
+  const h = harness();
+  await h.hello('zero');
+  const challenge = await h.request('challenge-start');
+  await h.advance(challenge.readyAt + 1000, { elapsed: 0 });
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), false);
+  assert.equal(h.storage.recreationLedger, undefined);
+  await h.advance(challenge.readyAt + 1000, { elapsed: challenge.policy.waitSeconds * 1000 });
+  assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), true);
+});
+
+test('a new explicit start replaces a lost cancellation without reusing the old wait', async () => {
+  const h = harness();
+  await h.hello('zero');
+  const first = await h.request('challenge-start');
+  await h.advance(first.readyAt);
+  const second = await h.request('challenge-start');
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.readyAt, first.readyAt + second.policy.waitSeconds * 1000);
+  await h.request('challenge-cancel', { id: first.id, explicit: true });
+  assert.equal(await h.request('challenge-submit', { id: first.id, input: first.prompt }), false);
+  assert.equal(await h.request('challenge-submit', { id: second.id, input: second.prompt }), false);
+  await h.advance(second.readyAt);
+  assert.equal(await h.request('challenge-submit', { id: second.id, input: second.prompt }), true);
+});
+
+test('a same-store grant invalidates other windows even when friction cannot increase', async () => {
+  const date = new Date(100_000);
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  for (const frictionEnabled of [false, true]) {
+    const h = harness({ storage: { settings: { frictionEnabled, waitSeconds: 1, browseSeconds: 5 },
+      recreationLedger: { version: 1, day, count: 100 } } });
+    const secondWindow = { tabId: 2, senderOverrides: { tab: { windowId: 2 } } };
+    const otherStore = { tabId: 3, senderOverrides: { tab: { windowId: 3, cookieStoreId: 'container-1' } } };
+    await h.hello('zero');
+    await h.hello('zero', 1, secondWindow);
+    await h.hello('zero', 1, otherStore);
+    const first = await h.request('challenge-start');
+    const stale = await h.request('challenge-start', {}, secondWindow);
+    const independent = await h.request('challenge-start', {}, otherStore);
+    await h.advance(first.readyAt);
+    assert.equal(await h.request('challenge-submit', { id: first.id, input: first.prompt }), true);
+    assert.ok(h.sent.some(({ tabId, message }) => tabId === 2 &&
+      message.type === 'antiscroll:challenge-invalidated' && message.id === stale.id));
+    await h.advance((await h.status()).deadline + 1);
+    assert.equal(await h.request('challenge-submit', { id: stale.id, input: stale.prompt }, secondWindow), false);
+    assert.equal(await h.request('challenge-submit', { id: independent.id, input: independent.prompt }, otherStore), true);
+  }
+});
+
+test('a failed grant does not invalidate another window challenge', async () => {
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1 } } });
+  const secondWindow = { tabId: 2, senderOverrides: { tab: { windowId: 2 } } };
+  await h.hello('zero');
+  await h.hello('zero', 1, secondWindow);
+  const first = await h.request('challenge-start');
+  const second = await h.request('challenge-start', {}, secondWindow);
+  await h.advance(first.readyAt);
+  h.failWrites();
+  assert.equal(await h.request('challenge-submit', { id: first.id, input: first.prompt }), false);
+  assert.equal(h.storage.recreationLedger, undefined);
+  assert.equal(await h.request('challenge-submit', { id: second.id, input: second.prompt }, secondWindow), true);
+});
+
+test('settings preview is extension-only and keeps private and regular cross-site counts separate', async () => {
+  const h = harness();
+  await h.recreation.ready;
+  const preview = (url, incognito = false, id = h.browser.runtime.id) => Promise.resolve(
+    h.browser.runtime.onMessage.fire({ type: 'antiscroll:friction-preview' },
+      { id, url, tab: { incognito } })[0]).then(value => structuredClone(value));
+  const options = h.browser.runtime.getURL('options/index.html');
+  assert.equal(await preview('https://www.instagram.com/'), undefined);
+  assert.equal(await preview(options, false, 'another-extension'), undefined);
+  const regular = await preview(options);
+  const privatePolicy = await preview(options, true);
+  assert.equal(regular.count, 0);
+  assert.equal(privatePolicy.count, 0);
+  await h.recreation.run(() => h.recreation.commit({ private: true, now: 100_000, site: 'youtube',
+    challenge: { id: 'private-yt', policy: privatePolicy }, writes: { youtubeAuthorization: { secret: true } } }));
+  await h.recreation.run(() => h.recreation.commit({ now: 100_000, site: 'instagram',
+    challenge: { id: 'regular-ig', policy: regular }, writes: { authorizationContexts: {} } }));
+  assert.equal((await preview(options)).count, 1);
+  assert.equal((await preview(options, true)).count, 1);
+  assert.equal(h.storage.recreationLedger.count, 1);
+  assert.equal(h.storage.youtubeAuthorization, undefined);
+  const restarted = harness({ storage: h.storage });
+  await restarted.recreation.ready;
+  assert.equal(restarted.recreation.policy({ now: 100_000 }).count, 1);
+  assert.equal(restarted.recreation.policy({ private: true, now: 100_000 }).count, 0);
+});
 
 test('opt-in decision diagnostics use the reliable observation time and a high-resolution clock', async () => {
   const disabled = harness();
@@ -213,7 +358,7 @@ test('confirmed conversation sends renew shared known-zero grace without resurre
 });
 
 test('cookie stores isolate unread, grace, full access and deadlines while same-store tabs share state', async () => {
-  const h = harness({ storage: { settings: { graceSeconds: 5, waitSeconds: 1, browseSeconds: 5 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, graceSeconds: 5, waitSeconds: 1, browseSeconds: 5 } } });
   assert.equal((await h.hello('positive')).snapshot.mode, 'DM_UNREAD');
   const other = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
   assert.equal((await h.hello('zero', 1, other)).snapshot.mode, 'BLOCKED');
@@ -229,7 +374,7 @@ test('cookie stores isolate unread, grace, full access and deadlines while same-
 });
 
 test('opening further cookie stores preserves both expired fallback and active full access across restart', async () => {
-  const storage = { settings: { graceSeconds: 1, waitSeconds: 1, browseSeconds: 10 } };
+  const storage = { settings: { frictionEnabled: false, graceSeconds: 1, waitSeconds: 1, browseSeconds: 10 } };
   const first = harness({ storage });
   await first.hello('unknown');
   await first.advance(104_000, { fireAlarm: true });
@@ -272,7 +417,7 @@ test('private and missing-metadata contexts are isolated and never persisted', a
 });
 
 test('closing the last private tab after pagehide releases its ephemeral FULL session', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1, browseSeconds: 5 } } });
   const privateDocument = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-private', incognito: true } } };
   assert.equal((await h.hello('zero', 1, privateDocument)).snapshot.mode, 'BLOCKED');
   const challenge = await h.request('challenge-start', {}, privateDocument);
@@ -287,7 +432,7 @@ test('closing the last private tab after pagehide releases its ephemeral FULL se
 });
 
 test('a tab switching from missing to available cookie-store metadata releases its former ephemeral grant', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1, browseSeconds: 5 } } });
   const missingMetadata = { senderOverrides: { tab: { cookieStoreId: undefined } } };
   await h.hello('zero', 1, missingMetadata);
   const challenge = await h.request('challenge-start', {}, missingMetadata);
@@ -309,7 +454,7 @@ test('legacy unscoped authorization is revoked instead of assigned to the defaul
 });
 
 test('a failed full grant in one store cannot be revived by a successful write in another', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1, browseSeconds: 5 } } });
   const other = { tabId: 2, senderOverrides: { tab: { cookieStoreId: 'firefox-container-2' } } };
   await h.hello('zero', 1, other);
   const challenge = await h.request('challenge-start', {}, other);
@@ -358,12 +503,11 @@ test('sender validation rejects foreign origins, nested frames and committed sta
 });
 
 test('a challenge needs matching text, elapsed wait and an explicit current-document submission', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 2, browseSeconds: 5, wordCount: 10 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 2, browseSeconds: 5, wordCount: 10 } } });
   await h.hello('zero');
   const first = await h.request('challenge-start');
   assert.equal(first.prompt.split(' ').length, 10);
   assert.equal(first.readyAt, 102_000);
-  assert.deepEqual(await h.request('challenge-start'), first);
   assert.equal(await h.request('challenge-submit', { id: first.id, input: first.prompt }), false);
   assert.equal((await h.status()).mode, 'BLOCKED');
   await h.advance(102_000);
@@ -383,7 +527,7 @@ test('a challenge needs matching text, elapsed wait and an explicit current-docu
 });
 
 test('cancel, tab change and document replacement invalidate pending challenges', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 1 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1 } } });
   await h.hello('zero');
   const cancelled = await h.request('challenge-start');
   await h.request('challenge-cancel', { id: cancelled.id });
@@ -470,7 +614,7 @@ test('native-only positive evidence has one short lease and delayed expiry ancho
 });
 
 test('native evidence deadline does not shorten or replace an explicit FULL grant', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 1, browseSeconds: 5, graceSeconds: 5 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1, browseSeconds: 5, graceSeconds: 5 } } });
   const native = await h.hello('positive', 1, {}, 'graphql');
   assert.equal(native.snapshot.nativeLeaseUntil, 103_000);
   const challenge = await h.request('challenge-start');
@@ -753,7 +897,7 @@ test('a failed startup read cannot overwrite unread authorization records before
 });
 
 test('a failed explicit FULL persistence does not grant browsing later on storage retry', async () => {
-  const h = harness({ storage: { settings: { waitSeconds: 1 } } });
+  const h = harness({ storage: { settings: { frictionEnabled: false, waitSeconds: 1 } } });
   await h.hello('zero');
   const challenge = await h.request('challenge-start');
   await h.advance(101_000);

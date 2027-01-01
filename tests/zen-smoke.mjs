@@ -67,7 +67,7 @@ function optionsFixture() {
     const sidebar = rect(document.querySelector('.sidebar'));
     const content = rect(document.querySelector('.content'));
     const links = [...document.querySelectorAll('.section-nav a')];
-    expect(links.length === 3, 'expected three section links');
+    expect(links.length === 7, 'expected seven section links');
     expect(links.every(link => byId(link.hash.slice(1)) && link.textContent.trim()), 'section links must target named sections');
     expect(links.filter(link => link.getAttribute('aria-current') === 'location').length === 1, 'one section must be current');
     const current = links.find(link => link.getAttribute('aria-current') === 'location');
@@ -206,6 +206,7 @@ function optionsFixture() {
           byId('waitSeconds').value = '4';
           byId('browseSeconds').value = '4';
           byId('wordCount').value = '10';
+          byId('frictionEnabled').checked = false;
           byId('diagnostics').checked = true;
           byId('settings').requestSubmit();
           await wait(() => byId('status').textContent === 'Settings saved.');
@@ -904,6 +905,15 @@ try {
 
   server = createServer((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
+    if (url.pathname.startsWith('/youtube-fixture/')) {
+      const route = url.pathname.slice('/youtube-fixture'.length);
+      const videoId = url.searchParams.get('v') === 'lmnopqrstuv' ? 'lmnopqrstuv' : 'abcdefghijk';
+      response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' });
+      response.end(`<!doctype html><html><head><title>YouTube synthetic fixture</title></head><body>
+        <main id="native-content">${route === '/results' ? `<a id="result" href="/youtube-fixture/watch?v=abcdefghijk">Select fixture video</a><ytd-reel-shelf-renderer id="shorts">Shorts shelf</ytd-reel-shelf-renderer>` : route === '/watch' ? `<ytd-watch-flexy video-id="${videoId}"><video class="html5-main-video" controls></video><aside id="related">Recommendations</aside><a id="next-video" href="/youtube-fixture/watch?v=lmnopqrstuv">Next video</a></ytd-watch-flexy>` : 'Home feed'}</main>
+        <script>requestAnimationFrame(() => { const native = document.getElementById('native-content'); document.documentElement.dataset.firstNativeVisible = String(native.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})); })</script></body></html>`);
+      return;
+    }
     // BiDi cannot resize or capture privileged moz-extension tabs in this Zen
     // build. Serve the same production options files on loopback for visual
     // checks, with a storage shim confined to this disposable test page.
@@ -939,6 +949,9 @@ try {
         'options/styles.css': 'text/css',
         'options/options.js': 'text/javascript',
         'shared/settings.js': 'text/javascript',
+        'shared/friction.js': 'text/javascript',
+        'shared/themes.js': 'text/javascript',
+        'options/theme.js': 'text/javascript',
         'assets/montserrat-latin.woff2': 'font/woff2',
         'assets/lock.svg': 'image/svg+xml',
       };
@@ -1097,7 +1110,7 @@ try {
     name: 'AntiScroll smoke fixture',
     version: manifest.version,
     browser_action: manifest.browser_action,
-    permissions: ['http://127.0.0.1/*', 'webRequest', 'webRequestBlocking'],
+    permissions: ['http://127.0.0.1/*', 'webRequest', 'webRequestBlocking', 'storage'],
     background: {
       scripts: ['shared/unread.js', 'shared/graphql.js', 'background.js', 'smoke-background.js'],
     },
@@ -1105,7 +1118,7 @@ try {
       matches: [`http://127.0.0.1/*`],
       exclude_matches: ['http://127.0.0.1/settings-preview/*'],
       css: gateContentScript.css,
-      js: ['content/glow.js', 'content/gate.js', 'content/detection.js', 'shared/observation.js', 'content/observation-session.js', 'content/smoke-bridge.js'],
+      js: ['shared/themes.js', 'content/glow.js', 'content/pause-appearance.js', 'content/gate.js', 'content/detection.js', 'shared/observation.js', 'content/observation-session.js', 'content/smoke-bridge.js'],
       css_origin: gateContentScript.css_origin,
       all_frames: false,
       run_at: gateContentScript.run_at,
@@ -1117,8 +1130,8 @@ try {
   await mkdir(path.join(fixtureExtensionPath, 'assets'), { recursive: true });
   await writeFile(path.join(fixtureExtensionPath, 'manifest.json'), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
   for (const file of [
-    'content/glow.js', 'content/gate.js', 'content/detection.js', 'content/styles.css', 'content/observation-session.js',
-    'shared/observation.js', 'shared/unread.js', 'background.js', 'assets/lock.svg',
+    'content/glow.js', 'content/pause-appearance.js', 'content/gate.js', 'content/detection.js', 'content/styles.css', 'content/observation-session.js',
+    'shared/observation.js', 'shared/unread.js', 'shared/themes.js', 'background.js', 'assets/lock.svg',
   ]) {
     await cp(path.join(repoRoot, file), path.join(fixtureExtensionPath, file));
   }
@@ -1284,9 +1297,12 @@ try {
       ...manifest.permissions.filter(permission => !permission.startsWith('https://')),
     ];
     authorizationManifest.browser_specific_settings.gecko.id = `antiscroll-authorization-smoke-${process.pid}@local`;
+    const youtubeScript = authorizationManifest.content_scripts.find(script => script.js.includes('content/youtube-controller.js'));
+    youtubeScript.matches = ['http://127.0.0.1/youtube-fixture/*'];
+    authorizationManifest.content_scripts = [authorizationManifest.content_scripts.find(script => script.js.includes('content/controller.js')), youtubeScript];
     authorizationManifest.content_scripts[0].matches = ['http://127.0.0.1/*'];
     authorizationManifest.content_scripts[0].exclude_matches = [
-      'http://127.0.0.1/bootstrap', 'http://127.0.0.1/settings-preview/*',
+      'http://127.0.0.1/bootstrap', 'http://127.0.0.1/settings-preview/*', 'http://127.0.0.1/youtube-fixture/*',
     ];
     authorizationManifest.content_scripts[0].js.push('content/smoke-read-authorization.js');
     authorizationManifest.background.scripts.push('smoke-options-background.js');
@@ -1298,12 +1314,13 @@ try {
       run_at: 'document_idle', all_frames: false,
     });
     await mkdir(authorizationExtensionPath, { recursive: true });
-    for (const file of [...manifest.background.scripts, ...gateContentScript.js, ...gateContentScript.css]) {
+    for (const file of new Set([...manifest.background.scripts, ...gateContentScript.js, ...gateContentScript.css, ...youtubeScript.js, ...youtubeScript.css])) {
       await mkdir(path.dirname(path.join(authorizationExtensionPath, file)), { recursive: true });
       await cp(path.join(repoRoot, file), path.join(authorizationExtensionPath, file));
     }
     await cp(path.join(repoRoot, 'assets'), path.join(authorizationExtensionPath, 'assets'), { recursive: true });
     await cp(path.join(repoRoot, 'options'), path.join(authorizationExtensionPath, 'options'), { recursive: true });
+    await cp(path.join(repoRoot, 'dashboard'), path.join(authorizationExtensionPath, 'dashboard'), { recursive: true });
     const optionsPath = path.join(authorizationExtensionPath, 'options', 'index.html');
     const optionsHtml = await readFile(optionsPath, 'utf8');
     await writeFile(optionsPath, optionsHtml.replace('</head>', '<script defer src="smoke-options.js"></script>\n</head>'));
@@ -1322,6 +1339,20 @@ try {
     assert.notEqual(fixtureAuthorizationSource, authorizationSource, 'authorization origin must be adapted');
     assert.doesNotMatch(fixtureAuthorizationSource, /(?:www\.)?instagram\.com/);
     await writeFile(path.join(authorizationExtensionPath, 'authorization.js'), fixtureAuthorizationSource);
+    const youtubeRoutesPath = path.join(authorizationExtensionPath, 'shared/youtube-routes.js');
+    const youtubeRouteSource = await readFile(youtubeRoutesPath, 'utf8');
+    const fixtureYoutubeRoutes = youtubeRouteSource.replace('const u = new URL(value);', `const u = new URL(value);
+      if (u.origin === ${JSON.stringify(origin)} && u.pathname.startsWith('/youtube-fixture/')) {
+        u.href = 'https://www.youtube.com' + u.pathname.slice('/youtube-fixture'.length) + u.search;
+      }`);
+    assert.notEqual(fixtureYoutubeRoutes, youtubeRouteSource, 'YouTube loopback route adapter must apply');
+    await writeFile(youtubeRoutesPath, fixtureYoutubeRoutes);
+    const youtubeGatePath = path.join(authorizationExtensionPath, 'content/youtube-gate.js');
+    const youtubeGateSource = await readFile(youtubeGatePath, 'utf8');
+    const fixtureYoutubeGate = youtubeGateSource.replace('mode: "closed"', 'mode: "open"')
+      .replace('https://www.youtube.com/results?', `${origin}/youtube-fixture/results?`);
+    assert.notEqual(fixtureYoutubeGate, youtubeGateSource, 'YouTube fixture gate adapter must apply');
+    await writeFile(youtubeGatePath, fixtureYoutubeGate);
     await writeFile(path.join(authorizationExtensionPath, 'smoke-options-background.js'), `browser.runtime.onMessage.addListener((message, sender) => {
       if (message?.type === 'antiscroll-smoke-open-options') return browser.runtime.openOptionsPage();
       if (message?.type === 'antiscroll-smoke-tab-context') return Promise.resolve({
@@ -2042,6 +2073,42 @@ try {
   assert.equal(optionsResult.passed, true, optionsResult.error);
   await command('browsingContext.close', { context: optionsContext });
   console.log('PASS options: desktop and narrow layouts, section navigation, keyboard toggle, defaults, validation and persistence');
+
+  if (!optionsOnly) {
+    const { context: youtubeContext } = await command('browsingContext.create', { type: 'tab' });
+    const youtubeMode = "document.documentElement.getAttribute('data-as-yt-open') || ''";
+    const youtubeGate = "document.getElementById('as-yt-gate')?.shadowRoot";
+    const youtubeClick = selector => clickElement(youtubeContext, `${youtubeGate}.querySelector(${JSON.stringify(selector)})`);
+    await navigateTo(youtubeContext, '/youtube-fixture/');
+    await waitForValue(youtubeContext, `Boolean(${youtubeGate})`, Boolean, 'YouTube early gate host did not mount');
+    assert.equal(await waitForValue(youtubeContext, 'document.documentElement.dataset.firstNativeVisible', value => value !== undefined, 'missing YouTube first-frame sample'), 'false');
+    assert.equal(await evaluate(youtubeContext, youtubeMode), '');
+    await waitForValue(youtubeContext, "Array.from(document.fonts).some(face => face.family === 'AntiScroll Montserrat' && face.status === 'loaded')",
+      Boolean, 'YouTube did not load the bundled Montserrat font');
+    assert.match(await evaluate(youtubeContext, `getComputedStyle(${youtubeGate}.querySelector('h1')).fontFamily`), /AntiScroll Montserrat/);
+    assert.match(await evaluate(youtubeContext, `getComputedStyle(${youtubeGate}.querySelector('#typing')).fontFamily`), /AntiScroll Montserrat/);
+    assert.equal(await evaluate(youtubeContext, `getComputedStyle(${youtubeGate}.querySelector('.lava-cluster')).animationName`), 'lava-travel');
+    await waitForValue(youtubeContext, `Boolean(${youtubeGate}.querySelector('.particle-globe-layer'))`, Boolean, 'YouTube particle globe did not mount');
+    await navigateTo(youtubeContext, '/youtube-fixture/results?search_query=fixture');
+    await waitForValue(youtubeContext, youtubeMode, value => value === 'search', 'native YouTube search remained gated');
+    assert.equal(await evaluate(youtubeContext, "getComputedStyle(document.getElementById('shorts')).display"), 'none');
+    await clickElement(youtubeContext, "document.getElementById('result')");
+    await waitForValue(youtubeContext, youtubeMode, value => value === 'video', 'trusted search result did not authorize the exact video');
+    assert.equal(await evaluate(youtubeContext, "getComputedStyle(document.getElementById('related')).display"), 'none');
+    assert.equal(await evaluate(youtubeContext, `Array.from(${youtubeGate}.querySelectorAll('.lava-cluster, .lava-blob')).every(element => element.getAnimations().length === 0)`), true,
+      'revealing the native YouTube video stops background animation');
+    await evaluate(youtubeContext, "history.pushState({}, '', '/youtube-fixture/watch?v=lmnopqrstuv'); true");
+    await waitForValue(youtubeContext, youtubeMode, value => value === '', 'unrelated video remained authorized');
+    await navigateTo(youtubeContext, '/youtube-fixture/watch?v=abcdefghijk');
+    await waitForValue(youtubeContext, `Boolean(${youtubeGate}?.querySelector('#watch')?.getClientRects().length)`, Boolean, 'direct video did not offer explicit selection');
+    await youtubeClick('#watch');
+    await waitForValue(youtubeContext, youtubeMode, value => value === 'video', 'explicit direct-video selection did not authorize');
+    await command('browsingContext.reload', { context: youtubeContext, wait: 'complete' });
+    await waitForValue(youtubeContext, `Boolean(${youtubeGate}?.querySelector('#watch')?.getClientRects().length)`, Boolean, 'reload unexpectedly restored a document-only video selection');
+    await command('browsingContext.close', { context: youtubeContext });
+    await command('browsingContext.activate', { context: primary });
+    console.log('PASS YouTube fixture: early coverage, native search, trusted single-video selection, recommendation suppression, unrelated-video restriction and document-only reload');
+  }
 
   if (!optionsOnly) {
   const authorizationStartedAt = performance.now();

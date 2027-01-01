@@ -1,0 +1,20 @@
+html:not([data-as-yt-open]) body > :not(#as-yt-gate) { display:none !important; }
+html:not([data-as-yt-open]) { background:#000 !important; }
+#as-yt-gate[hidden] { display:none !important; }
+html[data-as-yt-open="search"] ytd-reel-shelf-renderer,
+html[data-as-yt-open="search"] ytd-rich-shelf-renderer,
+html[data-as-yt-open="video"] #related,
+html[data-as-yt-open="video"] ytd-watch-next-secondary-results-renderer,
+html[data-as-yt-open="video"] .ytp-endscreen-content,
+html[data-as-yt-open="video"] .ytp-ce-element,
+html[data-as-yt-open="video"] .ytp-autonav-endscreen,
+html[data-as-yt-open="video"] .ytp-next-button,
+html[data-as-yt-open="video"] .ytp-miniplayer-button,
+html[data-as-yt-open="video"] ytd-playlist-panel-renderer,
+html[data-as-yt-open="video"] ytd-reel-shelf-renderer { display:none !important; }
+
+/* Keep unexpected root portals and top-layer surfaces covered as well. */
+html:not([data-as-yt-open]) > :not(head):not(body):not(#as-yt-gate),
+html:not([data-as-yt-open]) dialog[open],
+html:not([data-as-yt-open]) [popover],
+html:not([data-as-yt-open]) :fullscreen { display:none !important; }

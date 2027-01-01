@@ -38,10 +38,12 @@
     return value[0] % length;
   }
 
-  function createChallenge({ wordCount, waitMs, now }) {
+  function createChallenge({ wordCount, waitMs, now, monotonicNow }) {
     const readyAt = now + waitMs;
     if (!AntiScrollSettings.wordCounts.includes(wordCount) || !Number.isSafeInteger(now) || now < 0 ||
-        !Number.isSafeInteger(waitMs) || waitMs <= 0 || !Number.isSafeInteger(readyAt)) {
+        !Number.isSafeInteger(waitMs) || waitMs <= 0 || !Number.isSafeInteger(readyAt) ||
+        (monotonicNow !== undefined && (!Number.isFinite(monotonicNow) || monotonicNow < 0 ||
+          !Number.isFinite(monotonicNow + waitMs)))) {
       throw new RangeError("Invalid typing challenge settings or clock");
     }
 
@@ -59,6 +61,7 @@
       wordCount,
       prompt: selected.join(" "),
       readyAt,
+      ...(monotonicNow === undefined ? {} : { readyMono: monotonicNow + waitMs }),
     });
   }
 
@@ -70,15 +73,20 @@
   function isValidChallenge(challenge) {
     return typeof challenge?.id === "string" && challenge.id.length > 0 && challenge.id.length <= 128 &&
       Number.isSafeInteger(challenge.readyAt) && challenge.readyAt >= 0 &&
+      (challenge.readyMono === undefined || (Number.isFinite(challenge.readyMono) && challenge.readyMono >= 0)) &&
       [10, 15, 25, 50, 100].includes(challenge.wordCount) &&
       typeof challenge.prompt === "string" && challenge.prompt.length <= 2000 &&
       /^[a-z]+(?: [a-z]+)*$/.test(challenge.prompt) &&
       challenge.prompt.split(" ").length === challenge.wordCount;
   }
 
-  function isComplete(challenge, input, now) {
-    return isValidChallenge(challenge) && Number.isSafeInteger(now) &&
-      now >= challenge.readyAt && matchesText(challenge, input);
+  function isComplete(challenge, input, now, monotonicNow) {
+    if (!isValidChallenge(challenge) || !Number.isSafeInteger(now)) return false;
+    // Background challenges use their creating context's monotonic clock.
+    // A wall-clock adjustment cannot shorten or lengthen the required wait.
+    const elapsed = challenge.readyMono === undefined ? now >= challenge.readyAt :
+      Number.isFinite(monotonicNow) && monotonicNow >= challenge.readyMono;
+    return elapsed && matchesText(challenge, input);
   }
 
   globalThis.AntiScrollChallenge = Object.freeze({ createChallenge, matchesText, isValidChallenge, isComplete });

@@ -93,9 +93,9 @@ function harness({ webgl = true, shaderFailure = false, captureAllPoints = false
     cancelIdleCallback(key) { idles.delete(key); },
   });
   vm.runInContext(source, context);
-  const { activate, reset } = context.AntiScrollGlow.mount(modal, glow);
+  const { activate, reset, setPalette } = context.AntiScrollGlow.mount(modal, glow);
   return {
-    modal, document, window, preference, frames, idles, writes, canvases, children, draws, drawTimes, uploads, shaders, interactions, activate, reset,
+    modal, document, window, preference, frames, idles, writes, canvases, children, draws, drawTimes, uploads, shaders, interactions, activate, reset, setPalette,
     idle() { const list = [...idles.values()]; idles.clear(); for (const fn of list) fn(); },
     step(ms) { time += ms; const list = [...frames.values()]; frames.clear(); for (const fn of list) fn(time); },
     move(x, y, pointerType = "mouse") {
@@ -448,6 +448,25 @@ test("rotation and pointer smoothing continue when reduced motion starts enabled
 function lastWeights(h) {
   return h.interactions.at(-1)?.strokeWeights ?? [0, 0, 0];
 }
+
+test("palette changes update globe and ambient uniforms without rebuilding particles", () => {
+  const h = harness();
+  h.activate();
+  h.idle();
+  h.step(16);
+  const canvasCount = h.canvases.length;
+  const uploads = h.uploads.length;
+  h.setPalette("#123456", "#abcdef");
+  h.step(16);
+  const uniforms = h.interactions.at(-1);
+  assert.deepEqual(uniforms.particleColor, [0x12 / 255, 0x34 / 255, 0x56 / 255]);
+  assert.deepEqual(uniforms.ambientColor, [0xab / 255, 0xcd / 255, 0xef / 255]);
+  assert.equal(h.canvases.length, canvasCount);
+  assert.equal(h.uploads.length, uploads);
+  h.setPalette("url(bad)", "#ffffff");
+  h.step(16);
+  assert.deepEqual(h.interactions.at(-1).particleColor, uniforms.particleColor);
+});
 
 function strongestStroke(h) {
   return Math.max(...lastWeights(h).map(Math.abs));

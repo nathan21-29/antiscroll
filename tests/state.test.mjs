@@ -17,11 +17,32 @@ test('settings validate fields independently using positive bounded integer seco
   assert.deepEqual(normalize(), defaults);
   assert.deepEqual(wordCounts, [10, 15, 25, 50, 100]);
   assert.deepEqual(normalize({ graceSeconds: 5, waitSeconds: 2, browseSeconds: 7, wordCount: 25, diagnostics: true }), {
+    ...defaults,
     graceSeconds: 5, waitSeconds: 2, browseSeconds: 7, wordCount: 25, diagnostics: true,
   });
   assert.deepEqual(normalize({ graceSeconds: NaN, waitSeconds: '20', browseSeconds: 0, wordCount: 20, diagnostics: 1 }), defaults);
   assert.deepEqual(normalize({ graceSeconds: durationLimits.max + 1, waitSeconds: 0.5, browseSeconds: Infinity }), defaults);
   for (const wordCount of wordCounts) assert.equal(normalize({ wordCount }).wordCount, wordCount);
+});
+
+test('expansion settings migrate partial values and reject malformed or sparse friction schedules', () => {
+  const levels = [
+    { wordCount: 10, waitSeconds: 1 }, { wordCount: 10, waitSeconds: 1 },
+    { wordCount: 25, waitSeconds: 200 }, { wordCount: 50, waitSeconds: 3600 },
+  ];
+  const settings = normalize({ youtubeEnabled: false, youtubeDailySeconds: 86400,
+    youtubeBrowseSeconds: 1, frictionEnabled: false, frictionLevels: levels,
+    usageEnabled: false, usageRetentionDays: 7 });
+  assert.deepEqual(settings, { ...defaults, youtubeEnabled: false, youtubeDailySeconds: 86400,
+    youtubeBrowseSeconds: 1, frictionEnabled: false, frictionLevels: levels,
+    usageEnabled: false, usageRetentionDays: 7 });
+  assert.notEqual(settings.frictionLevels, levels);
+  assert.ok(settings.frictionLevels.every(Object.isFrozen));
+  for (const malformed of [Array(4), [levels[0], , levels[2], levels[3]],
+    [null, ...levels.slice(1)], [...levels.slice(0, 3), levels[0]], levels.slice(1)]) {
+    assert.deepEqual(normalize({ frictionLevels: malformed }).frictionLevels, defaults.frictionLevels);
+  }
+  assert.deepEqual(normalize({ youtubeDailySeconds: 86401, usageRetentionDays: 8 }), defaults);
 });
 
 test('checking awaits reliable observations and a confirmed initial zero blocks immediately', () => {

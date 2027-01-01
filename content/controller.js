@@ -33,9 +33,10 @@
 
   const challenge = gate.mountChallenge({
     start: () => send("challenge-start"),
-    cancel: id => send("challenge-cancel", { id }),
+    cancel: (id, explicit = false) => send("challenge-cancel", { id, ...(explicit ? { explicit: true } : {}) }),
     submit: (id, input) => send("challenge-submit", { id, input }),
     startSend,
+    leave: () => send("usage-leave"),
   });
 
   async function startSend() {
@@ -75,6 +76,9 @@
   function cover(message, phase = "paused") {
     countdown?.update(null);
     gate.cover(message, phase);
+    if (phase === "paused" && active && !awaiting && access?.mode !== "CHECKING" && access?.mode !== "FULL") {
+      globalThis.AntiScrollUsageView?.update("instagram", "blocked", true);
+    } else globalThis.AntiScrollUsageView?.clear();
   }
 
   const navigation = AntiScrollNavigation.create({
@@ -176,6 +180,10 @@
       challenge.setAvailable(false);
       gate.setRecovery(null);
       gate.reveal();
+      const route = AntiScrollRoutes.classifyRoute(location.href);
+      const usageMode = access.mode === "FULL" ? "recreational" :
+        AntiScrollRoutes.isMediaRoute?.(route) ? "shared-media" : "messaging";
+      globalThis.AntiScrollUsageView?.update("instagram", usageMode, true);
       const durationMs = access.mode === "FULL" ? access.fullDurationMs : access.dmDurationMs;
       if (root && timedModes.has(access.mode) && Number.isFinite(durationMs) && durationMs > 0) {
         if (!countdown) countdown = AntiScrollCountdown.mount(root);
@@ -298,7 +306,7 @@
     if (revalidateDocument()) return;
     if (message.type === "antiscroll:access") acceptBroadcast(message);
     if (message.type === "antiscroll:route-changed") reconcile();
-    if (message.type === "antiscroll:challenge-invalidated") challenge.reset();
+    if (message.type === "antiscroll:challenge-invalidated") challenge.invalidate(message.id);
   });
 
   unread.subscribe(result => {
