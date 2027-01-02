@@ -32,7 +32,7 @@
     const tabs = node("div", "", "theme-tabs");
     const currentPreview = node("div");
     const sample = preview(currentPreview);
-    const cards = node("div", "", "theme-cards");
+    const cards = node("div", "", "theme-collections");
     const editor = node("div", "", "theme-editor");
     const notice = node("p", "", "theme-note");
     notice.setAttribute("role", "status");
@@ -108,12 +108,15 @@
     function card(item, custom) {
       const el = node("article", "", "theme-card");
       el.dataset.active = String(state.activeId === item.id);
-      el.append(node("h3", item.name));
+      el.append(node(custom ? "h3" : "h4", item.name));
       const swatches = node("div", "", "theme-swatches");
       swatches.setAttribute("aria-hidden", "true");
-      for (const role of ["bg", "panel", "accent", "text", "typingCorrect", "typingError"]) {
+      const colors = item.swatches || ["bg", "panel", "accent", "secondaryAccent", "text", "typingError"]
+        .map(role => item.colors[role]);
+      for (const color of colors) {
         const swatch = node("span");
-        swatch.style.backgroundColor = item.colors[role];
+        swatch.style.backgroundColor = color;
+        swatch.title = color;
         swatches.append(swatch);
       }
       el.append(swatches);
@@ -264,15 +267,28 @@
         tabs.append(tab);
       }
       cards.replaceChildren();
-      if (view === "presets") for (const item of T.presets) cards.append(card(item, false));
-      else {
-        for (const item of state.custom) cards.append(card(item, true));
+      if (view === "presets") {
+        const categories = new Set(T.presets.map(item => item.category));
+        for (const category of categories) {
+          const section = node("section", "", "theme-category");
+          section.setAttribute("aria-label", category);
+          const grid = node("div", "", "theme-cards");
+          for (const item of T.presets.filter(item => item.category === category)) {
+            grid.append(card(item, false));
+          }
+          section.append(node("h3", category), grid);
+          cards.append(section);
+        }
+      } else {
+        const grid = node("div", "", "theme-cards");
+        for (const item of state.custom) grid.append(card(item, true));
         const create = button("Create from active theme", () => {
           const active = [...T.presets, ...state.custom].find(item => item.id === state.activeId);
           begin(active || T.presets[0]);
         });
         create.disabled = !!draft;
-        cards.append(create);
+        grid.append(create);
+        cards.append(grid);
       }
       renderEditor();
     }

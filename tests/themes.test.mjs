@@ -19,6 +19,76 @@ test("default and original presets cover every role and meet text contrast targe
   }
 });
 
+test("bliss+ preserves the original default and expanded presets are selectable with readable colors", () => {
+  const original = T.presets.find(preset => preset.name === "bliss+");
+  assert.equal(original.id, "nocturne");
+  assert.equal(T.resolve({ version: 1, activeId: "nocturne" }).colors, T.defaults);
+  assert.equal(original.colors.bg, "#000000");
+  assert.equal(original.colors.accent, "#f0d3c9");
+  assert.equal(original.colors.lavaHighlight, "#ffffff");
+
+  const expanded = [
+    ["monokai", "Monokai"], ["one-dark-pro", "One Dark Pro"], ["gmk-olivia", "GMK Olivia"],
+    ["gmk-wob", "GMK WoB"], ["gmk-darling", "GMK Darling"], ["gmk-botanical", "GMK Botanical"],
+    ["gmk-modern-dolch", "GMK Modern Dolch"], ["gmk-8008", "GMK 8008"],
+    ["green-plum", "Green Plum"], ["amber-toast", "Amber Toast"], ["strawberry-jam", "Strawberry Jam"],
+    ["fig-and-clay", "Fig & Clay"], ["moon-jelly", "Moon Jelly"], ["blue-current", "Blue Current"],
+    ["violet-jelly", "Violet Jelly"], ["glasswater", "Glasswater"], ["deep-sea", "Deep Sea"],
+  ];
+  const pairs = [
+    ["text", "panel", 4.5], ["text", "input", 4.5], ["secondaryText", "panel", 4.5],
+    ["mutedText", "bg", 4.5], ["accentText", "bg", 4.5], ["accent", "rail", 4.5],
+    ["accent", "selected", 4.5], ["onAccent", "glassPrimary", 4.5], ["onAccent", "hover", 4.5],
+    ["onAccent", "pressed", 4.5], ["typingUntyped", "bg", 4.5], ["typingCorrect", "bg", 4.5],
+    ["typingExtra", "bg", 3], ["keyText", "keyBg", 4.5], ["onAccent", "keyActive", 4.5],
+    ["typingCorrect", "keyError", 4.5], ["timerFill", "timerTrack", 3], ["timerFill", "panel", 4.5],
+    ["positive", "panel", 4.5], ["warning", "panel", 4.5], ["error", "panel", 4.5], ["info", "panel", 4.5],
+    ["chartMessaging", "panel", 3], ["chartIntentional", "panel", 3], ["chartRecreational", "panel", 3],
+  ];
+  for (const [id, name] of expanded) {
+    const preset = T.presets.find(item => item.id === id);
+    assert.equal(preset?.name, name);
+    const state = T.resolve({ version: 1, activeId: id });
+    assert.equal(state.activeId, id);
+    assert.deepEqual(T.record(state), { version: 1, activeId: id, custom: [] });
+    for (const [foreground, background, minimum] of pairs) {
+      assert.ok(T.contrast(state.colors[foreground], state.colors[background]) >= minimum,
+        `${name}: ${foreground} / ${background}`);
+    }
+    const values = new Map();
+    T.apply({ style: { setProperty: (key, value) => values.set(key, value) } }, state);
+    for (const role of T.roles) assert.equal(values.get(T.tokenName(role)), preset.colors[role]);
+    assert.equal(values.get("--as-color-scheme"), preset.light ? "light" : "dark");
+  }
+});
+
+test("photographic palettes retain all five sampled swatches and each preset has a collection", () => {
+  const references = {
+    "green-plum": ["#698936", "#565a37", "#192825", "#3a4630", "#a1977e"],
+    "amber-toast": ["#8d4922", "#b77b45", "#15292a", "#40484a", "#bb9f8a"],
+    "strawberry-jam": ["#9f2317", "#9f5548", "#353f40", "#162626", "#922e1e"],
+    "fig-and-clay": ["#703030", "#482a28", "#83493e", "#3f3830", "#977d66"],
+    "moon-jelly": ["#375289", "#042035", "#142e51", "#848cbd", "#15334f"],
+    "blue-current": ["#04516b", "#053450", "#052234", "#275869", "#648b9c"],
+    "violet-jelly": ["#7681b7", "#1b2469", "#25338b", "#181c4b", "#455a91"],
+    "glasswater": ["#407470", "#0f5451", "#3c5c67", "#162d35", "#124348"],
+    "deep-sea": ["#73a1d2", "#024387", "#06151c", "#012346", "#013066"],
+  };
+  const categoryCounts = new Map();
+  for (const preset of T.presets) {
+    assert.ok(preset.category);
+    categoryCounts.set(preset.category, (categoryCounts.get(preset.category) || 0) + 1);
+    if (!Object.hasOwn(references, preset.id)) continue;
+    assert.deepEqual(preset.swatches, references[preset.id]);
+    for (const color of preset.swatches) assert.ok(Object.values(preset.colors).includes(color), preset.id);
+  }
+  assert.deepEqual([...categoryCounts], [
+    ["AntiScroll originals", 4], ["Code editors", 2], ["Keycap sets", 6],
+    ["Everyday life · Earth & warmth", 4], ["Everyday life · Aquatic", 5],
+  ]);
+  assert.equal(new Set(T.presets.map(preset => preset.id)).size, T.presets.length);
+});
+
 test("custom records are bounded, stable, validated and migrate missing colors", () => {
   const raw = { version: 1, activeId: "custom-a", custom: [
     { id: "custom-a", name: "  Example  ", colors: { bg: "#AABBCC", text: "url(https://bad)" } },

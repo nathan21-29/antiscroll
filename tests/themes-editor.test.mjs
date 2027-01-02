@@ -88,6 +88,54 @@ test("editing remains local, handles keyboard and survives external theme change
   h.stop();
 });
 
+test("expanded theme cards apply and customize through the existing settings controls", async () => {
+  const h = harness();
+  assert.ok(h.byText("bliss+"));
+  for (const id of ["monokai", "one-dark-pro", "gmk-olivia", "gmk-wob", "gmk-darling",
+    "gmk-botanical", "gmk-modern-dolch", "gmk-8008"]) {
+    const apply = h.byKey(`apply-${id}`);
+    assert.ok(apply && !apply.disabled);
+    await apply.fire("click");
+    assert.equal(h.stored.activeId, id);
+    assert.equal(h.byKey(`apply-${id}`).disabled, true);
+  }
+  await h.byKey("apply-gmk-darling").fire("click");
+  assert.equal(h.document.documentElement.style.values["--as-color-scheme"], "light");
+  await h.byKey("edit-gmk-darling").fire("click");
+  const name = h.byKey("name");
+  assert.equal(name.value, "GMK Darling copy");
+  await h.byText("Save and apply").fire("click");
+  assert.equal(h.stored.activeId, "custom-test-id");
+  assert.equal(h.stored.custom[0].colors.bg, "#f8e7eb");
+  assert.equal(h.stored.custom[0].colors.keyBg, "#971a34");
+  h.stop();
+});
+
+test("preset collections render the nine photo swatches and support selecting and customizing each palette", async () => {
+  const h = harness();
+  const categories = h.find(el => el.className === "theme-collections").children;
+  assert.deepEqual(categories.map(el => [el.getAttribute("aria-label"), el.children[1].children.length]), [
+    ["AntiScroll originals", 4], ["Code editors", 2], ["Keycap sets", 6],
+    ["Everyday life · Earth & warmth", 4], ["Everyday life · Aquatic", 5],
+  ]);
+  const plum = h.byKey("apply-green-plum").parent.parent;
+  assert.deepEqual(plum.children[1].children.map(el => el.style.backgroundColor),
+    ["#698936", "#565a37", "#192825", "#3a4630", "#a1977e"]);
+  for (const id of ["green-plum", "amber-toast", "strawberry-jam", "fig-and-clay", "moon-jelly",
+    "blue-current", "violet-jelly", "glasswater", "deep-sea"]) {
+    await h.byKey(`apply-${id}`).fire("click");
+    assert.equal(h.stored.activeId, id);
+    assert.equal(h.byKey(`apply-${id}`).disabled, true);
+  }
+  assert.equal(h.document.documentElement.style.values["--as-bg"], "#06151c");
+  await h.byKey("edit-deep-sea").fire("click");
+  assert.equal(h.byKey("name").value, "Deep Sea copy");
+  await h.byText("Save and apply").fire("click");
+  assert.equal(h.stored.custom[0].colors.bg, "#06151c");
+  assert.equal(h.stored.custom[0].colors.lavaMid, "#024387");
+  h.stop();
+});
+
 test("pending saves lock the draft and failed writes retain it for correction", async () => {
   const h = harness({ deferSet: true });
   await h.byKey("edit-nocturne").fire("click");
