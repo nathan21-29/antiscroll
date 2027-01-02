@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const themes = await readFile(new URL("../shared/themes.js", import.meta.url), "utf8");
 const editor = await readFile(new URL("../options/theme.js", import.meta.url), "utf8");
-const background = await readFile(new URL("../theme-background.js", import.meta.url), "utf8");
+const background = await readFile(new URL("../preferences-background.js", import.meta.url), "utf8");
 
 function harness({ deferSet = false } = {}) {
   let listener, messageListener, stored = { version: 1, activeId: "nocturne", custom: [] };

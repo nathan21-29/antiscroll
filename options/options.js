@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const { durationLimits, wordCounts, usageRetentionDays: retentionChoices, normalize, defaults } = AntiScrollSettings;
+  const { durationLimits, wordCounts, challengeModes, usageRetentionDays: retentionChoices, normalize, defaults } = AntiScrollSettings;
   const form = document.getElementById("settings");
   const controls = document.getElementById("controls");
   const status = document.getElementById("status");
@@ -12,6 +12,11 @@
   const usageEnabled = document.getElementById("usageEnabled");
   const usageRetentionDays = document.getElementById("usageRetentionDays");
   const frictionEnabled = document.getElementById("frictionEnabled");
+  const cooldownEnabled = document.getElementById("cooldownEnabled");
+  const cooldownFields = [1, 2, 3].map(index => document.getElementById(`cooldownMinutes${index}`));
+  const cooldownReset = document.getElementById("cooldownResetMinutes");
+  const challengeMode = document.getElementById("challengeMode");
+  const pauseSeconds = document.getElementById("pauseSeconds");
   const tierFields = [1, 2, 3, 4].map(index => ({
     words: document.getElementById(`frictionWords${index}`),
     wait: document.getElementById(`frictionWait${index}`),
@@ -27,6 +32,16 @@
   const sectionLinks = [...document.querySelectorAll(".section-nav a")];
   const pageTitle = document.getElementById("page-title");
   const settingsPane = document.getElementById("settings-pane");
+  const durationHelp = document.getElementById("durationHelp");
+  const settingsActions = document.getElementById("settings-actions");
+  const profileFile = document.getElementById("profile-file");
+  const profileImport = document.getElementById("profile-import");
+  const profileExport = document.getElementById("profile-export");
+  const profileStatus = document.getElementById("profile-status");
+  let profileBusy = false;
+  let unmountTheme = null;
+
+  document.getElementById("about-version").textContent = `Version ${browser.runtime.getManifest().version}`;
 
   // Each category has its own pane, while all settings belong to the same form.
   function updateCurrentSection() {
@@ -38,6 +53,10 @@
       else link.removeAttribute("aria-current");
     }
     pageTitle.textContent = current.textContent.trim();
+    const readOnlySelected = ["#about-section", "#profile-section"].includes(current.hash);
+    durationHelp.hidden = readOnlySelected;
+    settingsActions.hidden = readOnlySelected;
+    status.hidden = readOnlySelected;
     settingsPane.scrollTop = 0;
   }
   updateCurrentSection();
@@ -47,7 +66,7 @@
     field.min = durationLimits.min;
     field.max = durationLimits.max;
   }
-  document.getElementById("durationHelp").textContent =
+  durationHelp.textContent =
     `Enter whole seconds from ${durationLimits.min} to ${durationLimits.max}.`;
 
   for (const field of [wordCount, ...tierFields.map(tier => tier.words)]) {
@@ -64,15 +83,115 @@
     option.textContent = `${days} days`;
     usageRetentionDays.append(option);
   }
+  const modeLabels = { typing: "Typing and wait", wait: "Quiet wait", breathing: "Guided breathing", planning: "Session planning" };
+  for (const mode of challengeModes) {
+    const option = document.createElement("option");
+    option.value = mode;
+    option.textContent = modeLabels[mode];
+    challengeMode.append(option);
+  }
 
   function showStatus(message, error = false) {
     status.textContent = message;
     status.classList.toggle("error", error);
   }
 
+  function showProfileStatus(message, error = false) {
+    profileStatus.textContent = message;
+    profileStatus.classList.toggle("error", error);
+  }
+
+  function setProfileBusy(busy) {
+    profileBusy = busy;
+    profileFile.disabled = profileImport.disabled = profileExport.disabled = busy;
+  }
+
+  profileFile.addEventListener("change", () => showProfileStatus(""));
+  profileExport.addEventListener("click", async () => {
+    if (profileBusy) return;
+    setProfileBusy(true);
+    try {
+      const { settings, themes } = await browser.storage.local.get(["settings", "themes"]);
+      const yaml = AntiScrollProfile.encode(settings, themes);
+      const url = URL.createObjectURL(new Blob([yaml], { type: "application/yaml" }));
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "antiscroll-profile.yaml";
+        document.body.append(link);
+        link.click();
+        link.remove();
+      } finally {
+        // Give Firefox time to begin reading the object URL.
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      showProfileStatus("Saved profile exported.");
+    } catch {
+      showProfileStatus("The profile could not be exported. Try again.", true);
+    } finally { setProfileBusy(false); }
+  });
+
+  profileImport.addEventListener("click", async () => {
+    if (profileBusy) return;
+    const file = profileFile.files?.[0];
+    if (!file) {
+      showProfileStatus("Choose a YAML profile first.", true);
+      profileFile.focus();
+      return;
+    }
+    if (file.size > AntiScrollProfile.MAX_FILE_BYTES) {
+      showProfileStatus("This profile exceeds the maximum file size.", true);
+      return;
+    }
+    setProfileBusy(true);
+    // Prevent edits or another save while the confirmed replacement is pending.
+    const previouslyDisabled = controls.disabled;
+    controls.disabled = true;
+    try {
+      const profile = AntiScrollProfile.decode(await file.text());
+      if (!window.confirm("Replace your saved settings and entire theme library with this profile? Unsaved settings and theme edits on this page will also be discarded.")) {
+        showProfileStatus("Import cancelled. Nothing was changed.");
+        return;
+      }
+      const revision = settingsRevision;
+      const result = await browser.runtime.sendMessage({ type: "antiscroll:profile-import", profile });
+      if (!result?.ok || !result.settings || !result.themes) {
+        showProfileStatus(result?.error || "The profile could not be imported. Try again.", true);
+        return;
+      }
+      // Storage events can arrive before the reply. Keep a newer snapshot if
+      // another tab changed settings after this import was committed.
+      if (revision === settingsRevision) baseline = normalize(result.settings);
+      populate(baseline || normalize(result.settings));
+      for (const field of [...durationFields, dailyField, wordCount, usageRetentionDays, challengeMode, pauseSeconds, cooldownReset, ...cooldownFields, ...tierFields.flatMap(tier => [tier.words, tier.wait])]) {
+        field.removeAttribute("aria-invalid");
+      }
+      // The theme editor keeps its own unsaved draft. Recreate it only after
+      // the import succeeds so cancellation and failures preserve that draft.
+      if (unmountTheme && typeof AntiScrollThemeOptions !== "undefined") {
+        unmountTheme();
+        unmountTheme = AntiScrollThemeOptions.mount(document.getElementById("theme-settings"));
+      }
+      profileFile.value = "";
+      showStatus("");
+      updatePreview();
+      refreshPolicy();
+      showProfileStatus("Profile imported. Settings and themes have been replaced.");
+    } catch {
+      showProfileStatus("The profile is invalid or could not be imported. Check the YAML file and try again.", true);
+    } finally {
+      controls.disabled = previouslyDisabled;
+      setProfileBusy(false);
+    }
+  });
+
   function validDuration(field) {
     const value = field.valueAsNumber;
     return Number.isSafeInteger(value) && value >= durationLimits.min && value <= durationLimits.max;
+  }
+
+  function validInteger(field, min, max) {
+    return Number.isSafeInteger(field.valueAsNumber) && field.valueAsNumber >= min && field.valueAsNumber <= max;
   }
 
   function focusInvalid(field) {
@@ -95,6 +214,11 @@
     if (keys.includes("usageRetentionDays")) usageRetentionDays.value = settings.usageRetentionDays;
     if (keys.includes("frictionEnabled")) frictionEnabled.checked = settings.frictionEnabled;
     if (keys.includes("frictionLevels")) populateTiers(settings.frictionLevels);
+    if (keys.includes("cooldownEnabled")) cooldownEnabled.checked = settings.cooldownEnabled;
+    if (keys.includes("cooldownMinutes")) cooldownFields.forEach((field, index) => { field.value = settings.cooldownMinutes[index]; });
+    if (keys.includes("cooldownResetMinutes")) cooldownReset.value = settings.cooldownResetMinutes;
+    if (keys.includes("challengeMode")) challengeMode.value = settings.challengeMode;
+    if (keys.includes("pauseSeconds")) pauseSeconds.value = settings.pauseSeconds;
   }
 
   function populateTiers(levels) {
@@ -111,6 +235,8 @@
       youtubeEnabled: youtubeEnabled.checked, youtubeDailySeconds: dailyField.valueAsNumber,
       usageEnabled: usageEnabled.checked, usageRetentionDays: Number(usageRetentionDays.value), frictionEnabled: frictionEnabled.checked,
       frictionLevels: tierFields.map(({ words, wait }) => ({ wordCount: Number(words.value), waitSeconds: wait.valueAsNumber })),
+      cooldownEnabled: cooldownEnabled.checked, cooldownMinutes: cooldownFields.map(field => field.valueAsNumber),
+      cooldownResetMinutes: cooldownReset.valueAsNumber, challengeMode: challengeMode.value, pauseSeconds: pauseSeconds.valueAsNumber,
     };
   }
 
@@ -129,7 +255,10 @@
   function updatePreview() {
     if (!Number.isSafeInteger(dailyCount)) return;
     const policy = AntiScrollFriction.policy(normalize(draft()), dailyCount);
-    frictionPreview.textContent = `${dailyCount} completed today. Next override: ${policy.wordCount} words and ${policy.waitSeconds} seconds.`;
+    const requirement = policy.mode === "typing"
+      ? `${policy.wordCount} words and ${policy.waitSeconds} seconds`
+      : `${modeLabels[policy.mode]} for ${policy.waitSeconds} seconds`;
+    frictionPreview.textContent = `${dailyCount} completed today. Next override: ${requirement}.`;
   }
 
   async function refreshPolicy() {
@@ -170,7 +299,7 @@
     event.preventDefault();
     if (controls.disabled) return;
 
-    for (const field of [...durationFields, dailyField, wordCount, usageRetentionDays, ...tierFields.flatMap(tier => [tier.words, tier.wait])]) field.removeAttribute("aria-invalid");
+    for (const field of [...durationFields, dailyField, wordCount, usageRetentionDays, challengeMode, pauseSeconds, cooldownReset, ...cooldownFields, ...tierFields.flatMap(tier => [tier.words, tier.wait])]) field.removeAttribute("aria-invalid");
     const invalidField = durationFields.find(field => !validDuration(field));
     if (invalidField) {
       focusInvalid(invalidField);
@@ -180,6 +309,28 @@
     if (!wordCounts.includes(Number(wordCount.value))) {
       focusInvalid(wordCount);
       showStatus("Choose one of the available typing word counts.", true);
+      return;
+    }
+    if (!challengeModes.includes(challengeMode.value)) {
+      focusInvalid(challengeMode);
+      showStatus("Choose an available challenge style.", true);
+      return;
+    }
+    if (!validInteger(pauseSeconds, 6, 3600)) {
+      focusInvalid(pauseSeconds);
+      showStatus("Choose a whole pause between 6 and 3,600 seconds.", true);
+      return;
+    }
+    for (const [index, field] of cooldownFields.entries()) {
+      if (!validInteger(field, 1, 180) || (index && field.valueAsNumber < cooldownFields[index - 1].valueAsNumber)) {
+        focusInvalid(field);
+        showStatus("Choose whole cooldown minutes from 1 to 180, with each tier at least as long as the preceding tier.", true);
+        return;
+      }
+    }
+    if (!validInteger(cooldownReset, 1, 1440)) {
+      focusInvalid(cooldownReset);
+      showStatus("Choose a whole inactivity period between 1 and 1,440 minutes.", true);
       return;
     }
     if (!Number.isSafeInteger(dailyField.valueAsNumber) || dailyField.valueAsNumber < 1 || dailyField.valueAsNumber > 86400) {
@@ -239,7 +390,7 @@
   }
 
   load();
-  if (typeof AntiScrollThemeOptions !== "undefined") AntiScrollThemeOptions.mount(document.getElementById("theme-settings"));
+  if (typeof AntiScrollThemeOptions !== "undefined") unmountTheme = AntiScrollThemeOptions.mount(document.getElementById("theme-settings"));
   window.addEventListener("focus", refreshPolicy);
   browser.storage.onChanged?.addListener((changes, area) => {
     if (area !== "local") return;

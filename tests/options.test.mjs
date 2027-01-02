@@ -10,6 +10,7 @@ const sources = await Promise.all(scripts.map(path => readFile(new URL(path, pag
 const durationIds = ['graceSeconds', 'waitSeconds', 'browseSeconds'];
 const defaults = { graceSeconds: 180, waitSeconds: 30, browseSeconds: 300, wordCount: 15, diagnostics: false };
 const expansionDefaults = { youtubeEnabled: true, youtubeBrowseSeconds: 300, youtubeDailySeconds: 1800,
+  cooldownEnabled: false, cooldownMinutes: [5, 10, 20], cooldownResetMinutes: 60, challengeMode: 'typing', pauseSeconds: 10,
   usageEnabled: true, usageRetentionDays: 90, frictionEnabled: true, frictionLevels: [
     { wordCount: 15, waitSeconds: 30 }, { wordCount: 25, waitSeconds: 60 },
     { wordCount: 50, waitSeconds: 120 }, { wordCount: 100, waitSeconds: 180 },
@@ -37,6 +38,8 @@ class Field {
   set value(value) { this.textValue = String(value); }
   get valueAsNumber() { return this.value.trim() ? Number(this.value) : NaN; }
   append(node) { this.children.push(node); }
+  click() { this.onClick?.(); }
+  remove() {}
   closest(selector) {
     assert.equal(selector, 'section');
     return this.section;
@@ -59,12 +62,15 @@ function harness(storage = {}, initialHash = '') {
   const writes = [];
   const reads = [];
   const patches = [];
+  const downloads = [];
+  const messages = [];
+  let confirmed = true;
   let savedSettings = null;
   let onChanged;
   const links = Array.from(html.matchAll(/<a href="(#[^"]+)"([^>]*)>([\s\S]*?)<\/a>/g), match => {
     const link = new Field();
     link.hash = match[1];
-    link.textContent = match[3].replace(/<[^>]+>/g, '').trim();
+    link.textContent = match[3].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim();
     if (match[2].includes('aria-current="location"')) link.setAttribute('aria-current', 'location');
     return link;
   });
@@ -76,9 +82,16 @@ function harness(storage = {}, initialHash = '') {
   const location = { hash: initialHash };
   const windowHandlers = new Map();
   const context = vm.createContext({
+    TextEncoder, Blob, setTimeout: callback => callback(),
+    URL: { createObjectURL: blob => { downloads.push({ blob }); return 'blob:profile'; }, revokeObjectURL() {} },
     document: {
       getElementById: id => nodes.get(id),
-      createElement: () => new Field(),
+      body: { append() {} },
+      createElement: tag => {
+        const field = new Field();
+        if (tag === 'a') field.onClick = () => Object.assign(downloads.at(-1), { href: field.href, name: field.download });
+        return field;
+      },
       querySelectorAll: selector => {
         assert.equal(selector, '.section-nav a');
         return links;
@@ -86,8 +99,9 @@ function harness(storage = {}, initialHash = '') {
     },
     location,
     history: { replaceState: (_, __, hash) => { location.hash = hash; } },
-    window: { addEventListener: (type, handler) => windowHandlers.set(type, handler) },
-    browser: { runtime: { async sendMessage(message) {
+    window: { addEventListener: (type, handler) => windowHandlers.set(type, handler), confirm: () => confirmed },
+    browser: { runtime: { getManifest: () => ({ version: '9.8.7' }), async sendMessage(message) {
+      messages.push(message);
       if (message.type !== 'antiscroll:settings-update') return storage.sendMessage?.(message) ?? null;
       const changes = structuredClone(message.changes);
       patches.push(changes);
@@ -111,7 +125,9 @@ function harness(storage = {}, initialHash = '') {
   }
   const field = id => nodes.get(id);
   return {
-    field, writes, reads, patches,
+    field, writes, reads, patches, downloads, messages,
+    confirm(value) { confirmed = value; },
+    encode(settings, themes) { return context.AntiScrollProfile.encode(settings, themes); },
     externalSettings(settings) {
       savedSettings = settings;
       onChanged({ settings: { newValue: settings } }, 'local');
@@ -143,7 +159,7 @@ function harness(storage = {}, initialHash = '') {
 }
 
 test('the options page loads its shared validator first and labels the controls and status', () => {
-  assert.deepEqual(scripts, ['../shared/settings.js', '../shared/friction.js', '../shared/themes.js', 'theme.js', 'options.js']);
+  assert.deepEqual(scripts, ['../shared/settings.js', '../shared/friction.js', '../shared/themes.js', '../shared/profile.js', 'theme.js', 'options.js']);
   for (const id of [...durationIds, 'wordCount', 'diagnostics']) {
     assert.match(html, new RegExp(`<label[^>]*for="${id}"`));
     const field = html.match(new RegExp(`<(?:input|select)\\b[^>]*id="${id}"[^>]*>`))?.[0];
@@ -186,6 +202,98 @@ test('section navigation shows one pane and updates its title without discarding
   assert.deepEqual(ui.selectedSections(), ['#direct-messages']);
   assert.equal(ui.values().graceSeconds, 95);
   assert.deepEqual(ui.writes, []);
+});
+
+test('About can be opened directly, shows the installed version and preserves pending edits', async () => {
+  const ui = harness({}, '#about-section');
+  await ui.ready();
+  assert.deepEqual(ui.selectedSections(), ['#about-section']);
+  assert.deepEqual(ui.visibleSections(), ['#about-section']);
+  assert.equal(ui.field('page-title').textContent, 'About');
+  assert.equal(ui.field('about-version').textContent, 'Version 9.8.7');
+  for (const id of ['durationHelp', 'settings-actions', 'status']) assert.equal(ui.field(id).hidden, true);
+
+  ui.navigate('#direct-messages');
+  for (const id of ['durationHelp', 'settings-actions', 'status']) assert.equal(ui.field(id).hidden, false);
+  ui.input('graceSeconds', 95);
+  ui.navigate('#about-section');
+  ui.navigate('#direct-messages');
+  assert.equal(ui.values().graceSeconds, 95);
+  assert.deepEqual(ui.writes, []);
+});
+
+test('profile navigation preserves edits and exports only the saved profile', async () => {
+  const ui = harness({ get: () => ({ settings: { graceSeconds: 42 }, themes: undefined }) });
+  await ui.ready();
+  ui.input('graceSeconds', 95);
+  ui.navigate('#profile-section');
+  assert.equal(ui.field('page-title').textContent, 'Import & export');
+  for (const id of ['durationHelp', 'settings-actions', 'status']) assert.equal(ui.field(id).hidden, true);
+  await ui.field('profile-export').dispatch('click');
+  assert.deepEqual(Array.from(ui.reads.at(-1)), ['settings', 'themes']);
+  assert.equal(ui.downloads[0].name, 'antiscroll-profile.yaml');
+  assert.match(await ui.downloads[0].blob.text(), /graceSeconds: 42\n/);
+  ui.navigate('#direct-messages');
+  assert.equal(ui.values().graceSeconds, 95);
+});
+
+test('profile import validates and confirms before replacing drafts', async () => {
+  const ui = harness({ sendMessage: message => message.type === 'antiscroll:profile-import'
+    ? { ok: true, settings: message.profile.settings, themes: message.profile.themes } : null });
+  await ui.ready();
+  ui.input('graceSeconds', 95);
+  ui.navigate('#profile-section');
+  const yaml = ui.encode({ graceSeconds: 42 });
+  const input = ui.field('profile-file');
+  input.files = [{ size: 300000, text: async () => yaml }];
+  await ui.field('profile-import').dispatch('click');
+  assert.match(ui.field('profile-status').textContent, /maximum file size/);
+  input.files = [{ size: 10, text: async () => 'invalid' }];
+  await ui.field('profile-import').dispatch('click');
+  assert.match(ui.field('profile-status').textContent, /invalid/);
+  input.files = [{ size: yaml.length, text: async () => yaml }];
+  ui.confirm(false);
+  await ui.field('profile-import').dispatch('click');
+  assert.equal(ui.values().graceSeconds, 95);
+  assert.equal(ui.messages.some(message => message.type === 'antiscroll:profile-import'), false);
+  ui.confirm(true);
+  await ui.field('profile-import').dispatch('click');
+  assert.equal(ui.values().graceSeconds, 42);
+  assert.match(ui.field('profile-status').textContent, /imported/);
+  assert.equal(ui.messages.filter(message => message.type === 'antiscroll:profile-import').length, 1);
+});
+
+test('a rejected profile import leaves local edits intact', async () => {
+  const ui = harness({ sendMessage: message => message.type === 'antiscroll:profile-import'
+    ? { ok: false, error: 'Storage unavailable.' } : null });
+  await ui.ready();
+  ui.input('graceSeconds', 95);
+  const yaml = ui.encode({ graceSeconds: 42 });
+  ui.field('profile-file').files = [{ size: yaml.length, text: async () => yaml }];
+  await ui.field('profile-import').dispatch('click');
+  assert.equal(ui.values().graceSeconds, 95);
+  assert.equal(ui.field('profile-status').textContent, 'Storage unavailable.');
+});
+
+test('pending import prevents edits and respects a newer settings snapshot', async () => {
+  let finish, imported;
+  const ui = harness({ sendMessage: message => {
+    if (message.type !== 'antiscroll:profile-import') return null;
+    imported = message.profile;
+    return new Promise(resolve => { finish = resolve; });
+  } });
+  await ui.ready();
+  ui.input('graceSeconds', 95);
+  const yaml = ui.encode({ graceSeconds: 42 });
+  ui.field('profile-file').files = [{ size: yaml.length, text: async () => yaml }];
+  const pending = ui.field('profile-import').dispatch('click');
+  await ui.ready();
+  assert.equal(ui.field('controls').disabled, true);
+  ui.externalSettings({ ...defaults, ...expansionDefaults, graceSeconds: 51 });
+  finish({ ok: true, settings: imported.settings, themes: imported.themes });
+  await pending;
+  assert.equal(ui.field('controls').disabled, false);
+  assert.equal(ui.values().graceSeconds, 51);
 });
 
 test('saving reveals the pane containing an invalid setting before focusing it', async () => {
@@ -373,6 +481,18 @@ test('a delayed policy refresh cannot overwrite a newer override and budget snap
   assert.match(ui.field('friction-preview').textContent, /2 completed today.*50 words and 120 seconds/);
 });
 
+test('friction preview describes the selected alternative and its effective pause', async () => {
+  const ui = harness({ sendMessage: ({ type }) => type === 'antiscroll:friction-preview' ? { count: 2 } : null });
+  await ui.ready();
+  assert.match(ui.field('friction-preview').textContent, /2 completed today.*50 words and 120 seconds/);
+  for (const [mode, label] of [['wait', 'Quiet wait'], ['breathing', 'Guided breathing'], ['planning', 'Session planning']]) {
+    ui.input('challengeMode', mode);
+    assert.equal(ui.field('friction-preview').textContent, `2 completed today. Next override: ${label} for 120 seconds.`);
+  }
+  ui.input('challengeMode', 'typing');
+  assert.match(ui.field('friction-preview').textContent, /50 words and 120 seconds/);
+});
+
 test('settings updates from another tab preserve local edits and cannot be overwritten by a stale save', async () => {
   const ui = harness();
   await ui.ready();
@@ -387,9 +507,53 @@ test('settings updates from another tab preserve local edits and cannot be overw
   assert.equal(ui.writes[0].settings.usageEnabled, false);
 });
 
+test('cooldown and challenge options validate, focus their panes and save only changed fields', async () => {
+  const ui = harness({}, '#direct-messages');
+  await ui.ready();
+  assert.equal(ui.field('challengeMode').value, 'typing');
+  assert.deepEqual(ui.field('challengeMode').children.map(option => option.value), ['typing', 'wait', 'breathing', 'planning']);
+  assert.equal(ui.field('cooldownEnabled').checked, false);
+  assert.equal(ui.field('pauseSeconds').valueAsNumber, 10);
+  ui.input('challengeMode', 'invalid');
+  await ui.submit();
+  assert.equal(ui.focused(), 'challengeMode');
+  ui.input('challengeMode', 'breathing');
+  ui.input('pauseSeconds', 5);
+  await ui.submit();
+  assert.equal(ui.focused(), 'pauseSeconds');
+  ui.input('pauseSeconds', 6);
+  ui.input('cooldownMinutes2', 4);
+  await ui.submit();
+  assert.equal(ui.focused(), 'cooldownMinutes2');
+  assert.deepEqual(ui.visibleSections(), ['#cooldown-section']);
+  ui.input('cooldownMinutes2', 180);
+  ui.input('cooldownMinutes3', 180);
+  ui.input('cooldownResetMinutes', 1441);
+  await ui.submit();
+  assert.equal(ui.focused(), 'cooldownResetMinutes');
+  ui.input('cooldownResetMinutes', 1440);
+  ui.field('cooldownEnabled').checked = true;
+  await ui.submit();
+  assert.deepEqual(ui.patches, [{ cooldownEnabled: true, cooldownMinutes: [5, 180, 180],
+    cooldownResetMinutes: 1440, challengeMode: 'breathing', pauseSeconds: 6 }]);
+});
+
+test('external settings updates preserve edited cooldown tiers and update untouched challenge fields', async () => {
+  const ui = harness();
+  await ui.ready();
+  ui.input('cooldownMinutes2', 12);
+  ui.externalSettings({ ...defaults, ...expansionDefaults, cooldownMinutes: [6, 10, 25], challengeMode: 'planning' });
+  assert.equal(ui.field('cooldownMinutes1').valueAsNumber, 5);
+  assert.equal(ui.field('cooldownMinutes2').valueAsNumber, 12);
+  assert.equal(ui.field('challengeMode').value, 'planning');
+  await ui.submit();
+  assert.deepEqual(ui.patches, [{ cooldownMinutes: [5, 12, 20] }]);
+});
+
 test('background serializes settings patches and rejects content-page senders', async () => {
-  const source = await readFile(new URL('../background.js', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../preferences-background.js', import.meta.url), 'utf8');
   const settingsSource = await readFile(new URL('../shared/settings.js', import.meta.url), 'utf8');
+  const themesSource = await readFile(new URL('../shared/themes.js', import.meta.url), 'utf8');
   const listeners = [];
   const sender = { id: 'antiscroll@local', url: 'moz-extension://test/options/index.html#usage-section' };
   let current = null, release, fail = false;
@@ -410,6 +574,7 @@ test('background serializes settings patches and rejects content-page senders', 
     AntiScrollGraphQL: { observe() {} }, AntiScrollUnread: { classifyGraphQL() {} },
   });
   vm.runInContext(settingsSource, context);
+  vm.runInContext(themesSource, context);
   vm.runInContext(source, context);
   const edit = (changes, from = sender) => listeners[0]({ type: 'antiscroll:settings-update', changes }, from);
   assert.equal(edit({ youtubeEnabled: false }, { ...sender, url: 'https://www.youtube.com/' }), undefined);

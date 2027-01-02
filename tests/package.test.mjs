@@ -9,7 +9,7 @@ const cwd = path.dirname(path.dirname(packageScript));
 
 test('release package allowlist and local references pass without writing an archive', () => {
   const output = execFileSync(process.execPath, [packageScript, '--check'], { cwd, encoding: 'utf8' });
-  assert.match(output, /Verified AntiScroll 0\.1\.0: 44 production files/);
+  assert.match(output, /Verified AntiScroll 0\.1\.0: 46 production files/);
 });
 
 test('release package CLI rejects incomplete or conflicting output options', () => {

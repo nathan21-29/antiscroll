@@ -65,8 +65,8 @@ function harness(initialPath = thread) {
       disconnect() { mutations.delete(this.callback); }
     },
     AntiScrollCountdown: {
-      mount(parent) {
-        const display = { parent, updates: [], destroyed: false };
+      mount(parent, { onFinish } = {}) {
+        const display = { parent, updates: [], destroyed: false, onFinish };
         countdowns.push(display);
         return {
           update(value) { display.updates.push(value ? { ...value } : null); },
@@ -99,6 +99,8 @@ function harness(initialPath = thread) {
         gate.challenge = callbacks;
         return {
           setAvailable(value) { gate.available = value; },
+          setDurations(value) { gate.durations = [...value]; },
+          setCooldown(value) { gate.cooldown = value; },
           invalidate(id) { gate.invalidated = id; },
           reset() { gate.resets += 1; },
         };
@@ -522,4 +524,27 @@ test('root replacement destroys the previous countdown and waits for reauthoriza
   await h.reply(h.latestHello(), timedAccess('FULL', 2, timeOrigin + 10000, 10000));
   assert.equal(h.countdowns.length, 2);
   assert.deepEqual(h.countdowns[1].updates.at(-1), { mode: 'FULL', deadline: timeOrigin + 10000, durationMs: 10000 });
+});
+
+test('the duration choice and cooldown come from the authority, and early finish covers before revalidation', async () => {
+  const h = harness('/explore/');
+  const blocked = access('BLOCKED', 1);
+  Object.assign(blocked.snapshot, { durationOptionsMs: [60000, 180000], cooldownUntil: timeOrigin + 300000 });
+  await h.reply(h.latestHello(), blocked);
+  assert.deepEqual(h.gate.durations, [60000, 180000]);
+  assert.equal(h.gate.cooldown, timeOrigin + 300000);
+  const full = timedAccess('FULL', 2, timeOrigin + 60000, 60000);
+  h.message(full);
+  const display = h.countdowns[0];
+  assert.equal(h.gate.covered, false);
+  const finishing = display.onFinish({ deadline: full.snapshot.deadline });
+  const request = h.requests.findLast(entry => entry.message.type === 'antiscroll:finish-full');
+  assert.equal(request.message.deadline, full.snapshot.deadline);
+  await h.reply(request, true);
+  assert.equal(await finishing, true);
+  assert.equal(h.gate.covered, true);
+  assert.equal(display.updates.at(-1), null);
+  await h.reply(h.latestHello(), { ...blocked, revision: 3 });
+  assert.equal(h.gate.covered, true);
+  assert.match(h.gate.message, /browsing session has ended/i);
 });

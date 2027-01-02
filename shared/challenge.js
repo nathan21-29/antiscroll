@@ -38,27 +38,33 @@
     return value[0] % length;
   }
 
-  function createChallenge({ wordCount, waitMs, now, monotonicNow }) {
+  const modes = Object.freeze(["typing", "wait", "breathing", "planning"]);
+
+  function createChallenge({ wordCount, waitMs, now, monotonicNow, mode = "typing" }) {
     const readyAt = now + waitMs;
-    if (!AntiScrollSettings.wordCounts.includes(wordCount) || !Number.isSafeInteger(now) || now < 0 ||
+    if (!modes.includes(mode) || (mode === "typing" && !AntiScrollSettings.wordCounts.includes(wordCount)) ||
+        !Number.isSafeInteger(now) || now < 0 ||
         !Number.isSafeInteger(waitMs) || waitMs <= 0 || !Number.isSafeInteger(readyAt) ||
         (monotonicNow !== undefined && (!Number.isFinite(monotonicNow) || monotonicNow < 0 ||
           !Number.isFinite(monotonicNow + waitMs)))) {
       throw new RangeError("Invalid typing challenge settings or clock");
     }
 
-    const pool = words.slice();
     const selected = [];
-    for (let index = 0; index < wordCount; index++) {
-      const choice = randomIndex(pool.length);
-      selected.push(pool[choice]);
-      pool[choice] = pool[pool.length - 1];
-      pool.pop();
+    if (mode === "typing") {
+      const pool = words.slice();
+      for (let index = 0; index < wordCount; index++) {
+        const choice = randomIndex(pool.length);
+        selected.push(pool[choice]);
+        pool[choice] = pool[pool.length - 1];
+        pool.pop();
+      }
     }
 
     return Object.freeze({
       id: crypto.randomUUID(),
-      wordCount,
+      mode,
+      wordCount: mode === "typing" ? wordCount : 0,
       prompt: selected.join(" "),
       readyAt,
       ...(monotonicNow === undefined ? {} : { readyMono: monotonicNow + waitMs }),
@@ -66,15 +72,24 @@
   }
 
   function matchesText(challenge, input) {
+    const mode = challenge?.mode === undefined ? "typing" : challenge.mode;
+    if (mode !== "typing") {
+      return modes.includes(mode) && challenge.wordCount === 0 && challenge.prompt === "" &&
+        input === (mode === "planning" ? "planned" : "");
+    }
     return typeof challenge?.prompt === "string" && challenge.prompt.length > 0 &&
       typeof input === "string" && input === challenge.prompt;
   }
 
   function isValidChallenge(challenge) {
-    return typeof challenge?.id === "string" && challenge.id.length > 0 && challenge.id.length <= 128 &&
+    const mode = challenge?.mode === undefined ? "typing" : challenge.mode;
+    const validHeader = modes.includes(mode) && typeof challenge?.id === "string" &&
+      challenge.id.length > 0 && challenge.id.length <= 128 &&
       Number.isSafeInteger(challenge.readyAt) && challenge.readyAt >= 0 &&
-      (challenge.readyMono === undefined || (Number.isFinite(challenge.readyMono) && challenge.readyMono >= 0)) &&
-      [10, 15, 25, 50, 100].includes(challenge.wordCount) &&
+      (challenge.readyMono === undefined || (Number.isFinite(challenge.readyMono) && challenge.readyMono >= 0));
+    if (!validHeader) return false;
+    if (mode !== "typing") return challenge.wordCount === 0 && challenge.prompt === "";
+    return [10, 15, 25, 50, 100].includes(challenge.wordCount) &&
       typeof challenge.prompt === "string" && challenge.prompt.length <= 2000 &&
       /^[a-z]+(?: [a-z]+)*$/.test(challenge.prompt) &&
       challenge.prompt.split(" ").length === challenge.wordCount;
@@ -89,5 +104,5 @@
     return elapsed && matchesText(challenge, input);
   }
 
-  globalThis.AntiScrollChallenge = Object.freeze({ createChallenge, matchesText, isValidChallenge, isComplete });
+  globalThis.AntiScrollChallenge = Object.freeze({ modes, createChallenge, matchesText, isValidChallenge, isComplete });
 })();

@@ -52,8 +52,8 @@ test('host access stays scoped to Instagram and YouTube, with independent early 
   assert.equal(manifest.host_permissions, undefined);
   assert.deepEqual(manifest.background.scripts, [
     'shared/unread.js', 'shared/graphql.js', 'shared/settings.js', 'background.js',
-    'shared/themes.js', 'theme-background.js',
-    'shared/state.js', 'shared/challenge.js', 'shared/friction.js', 'shared/youtube-routes.js',
+    'shared/themes.js', 'shared/profile.js', 'preferences-background.js',
+    'shared/state.js', 'shared/challenge.js', 'shared/friction.js', 'shared/cooldown.js', 'shared/youtube-routes.js',
     'shared/youtube-budget.js', 'shared/usage.js', 'usage-background.js', 'authorization.js',
     'youtube-authorization.js',
   ]);
@@ -66,6 +66,7 @@ test('host access stays scoped to Instagram and YouTube, with independent early 
   assert.ok(youtube.js.indexOf('content/glow.js') < youtube.js.indexOf('content/pause-appearance.js'));
   assert.ok(youtube.js.includes('content/pause-appearance.js'));
   assert.ok(youtube.js.indexOf('content/pause-appearance.js') < youtube.js.indexOf('content/youtube-gate.js'));
+  assert.ok(youtube.js.indexOf('content/countdown.js') < youtube.js.indexOf('content/youtube-controller.js'));
   assert.ok(!youtube.js.includes('content/controller.js'));
 });
 

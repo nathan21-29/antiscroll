@@ -67,7 +67,7 @@ function optionsFixture() {
     const sidebar = rect(document.querySelector('.sidebar'));
     const content = rect(document.querySelector('.content'));
     const links = [...document.querySelectorAll('.section-nav a')];
-    expect(links.length === 7, 'expected seven section links');
+    expect(links.length === 10, 'expected ten section links');
     expect(links.every(link => byId(link.hash.slice(1)) && link.textContent.trim()), 'section links must target named sections');
     expect(links.filter(link => link.getAttribute('aria-current') === 'location').length === 1, 'one section must be current');
     const current = links.find(link => link.getAttribute('aria-current') === 'location');
@@ -98,6 +98,23 @@ function optionsFixture() {
     const contentElement = document.querySelector('.content');
     expect(contentElement.scrollWidth <= contentElement.clientWidth + 1, 'horizontal content overflow');
     expect(document.querySelector('button[type=submit]')?.textContent.trim() === 'Save settings', 'save action missing');
+    const aboutSelected = activeId === 'about-section';
+    const profileSelected = activeId === 'profile-section';
+    expect(Boolean(byId('settings-actions').getClientRects().length) === !(aboutSelected || profileSelected), 'save action visibility does not match category');
+    if (aboutSelected) {
+      expect(byId('about-version').textContent === `Version ${browser.runtime.getManifest().version}`, 'wrong installed version');
+      expect(!byId('durationHelp').getClientRects().length, 'duration help is visible on About');
+    }
+    if (profileSelected) {
+      expect(!byId('durationHelp').getClientRects().length, 'duration help is visible on Import & export');
+      expect(byId('profile-file').labels?.length === 1, 'profile file input needs an accessible label');
+      const pane = byId('settings-pane');
+      expect(pane.scrollWidth <= pane.clientWidth + 1, 'profile pane has horizontal overflow');
+      for (const id of ['profile-file', 'profile-import', 'profile-export']) {
+        const bounds = rect(byId(id));
+        expect(bounds.width > 0 && bounds.x >= -1 && bounds.x + bounds.width <= innerWidth + 1, id + ' extends beyond the viewport');
+      }
+    }
     expect(byId('status').getAttribute('role') === 'status', 'status is not announced');
     const contrasts = [...document.querySelectorAll('h1, .setting-copy p, .setting-copy label, .section-nav a, button[type=submit]')]
       .map(contrast);
@@ -924,7 +941,7 @@ try {
           const listeners = [];
           const values = {};
           globalThis.smokeOptionsStorage = values;
-          globalThis.browser = { storage: {
+          globalThis.browser = { runtime: { getManifest: () => ({ version: ${JSON.stringify(manifest.version)} }) }, storage: {
             local: {
               async get(key) { return { [key]: values[key] }; },
               async set(entries) {
@@ -951,6 +968,7 @@ try {
         'shared/settings.js': 'text/javascript',
         'shared/friction.js': 'text/javascript',
         'shared/themes.js': 'text/javascript',
+        'shared/profile.js': 'text/javascript',
         'options/theme.js': 'text/javascript',
         'assets/montserrat-latin.woff2': 'font/woff2',
         'assets/lock.svg': 'image/svg+xml',
@@ -1318,6 +1336,13 @@ try {
       await mkdir(path.dirname(path.join(authorizationExtensionPath, file)), { recursive: true });
       await cp(path.join(repoRoot, file), path.join(authorizationExtensionPath, file));
     }
+    // Open the countdown shadow only in the disposable fixture so BiDi can
+    // exercise its trusted Finish browsing button on both sites.
+    const countdownPath = path.join(authorizationExtensionPath, 'content/countdown.js');
+    const countdownSource = await readFile(countdownPath, 'utf8');
+    const fixtureCountdown = countdownSource.replace('mode: "closed"', 'mode: "open"');
+    assert.notEqual(fixtureCountdown, countdownSource, 'countdown fixture adapter must apply');
+    await writeFile(countdownPath, fixtureCountdown);
     await cp(path.join(repoRoot, 'assets'), path.join(authorizationExtensionPath, 'assets'), { recursive: true });
     await cp(path.join(repoRoot, 'options'), path.join(authorizationExtensionPath, 'options'), { recursive: true });
     await cp(path.join(repoRoot, 'dashboard'), path.join(authorizationExtensionPath, 'dashboard'), { recursive: true });
@@ -1376,6 +1401,12 @@ try {
         const { settings } = await browser.storage.local.get('settings');
         await browser.storage.local.set({ settings: { ...settings, wordCount: Number(event.detail) } });
         document.documentElement.setAttribute('data-smoke-word-count', String(event.detail));
+      });
+      document.addEventListener('antiscroll-smoke-browse-seconds', async event => {
+        const { settings } = await browser.storage.local.get('settings');
+        const browseSeconds = Number(event.detail);
+        await browser.storage.local.set({ settings: { ...settings, browseSeconds } });
+        document.documentElement.setAttribute('data-smoke-browse-seconds', String(browseSeconds));
       });
       globalThis.AntiScrollUnreadSession.subscribe(({ kind, count, titleCount }) => {
         document.documentElement?.setAttribute('data-smoke-signal', JSON.stringify({ kind, count, titleCount }));
@@ -2017,7 +2048,7 @@ try {
   }
   for (const viewport of [{ width: 1200, height: 900 }, { width: 600, height: 720 }, { width: 320, height: 720 }]) {
     await setViewport(previewContext, viewport);
-    for (const [pane, name] of ['direct-messages', 'browsing-override', 'diagnostics-section'].entries()) {
+    for (const [pane, name] of [[0, 'direct-messages'], [1, 'browsing-override'], [2, 'diagnostics-section'], [8, 'about-section'], [9, 'profile-section']]) {
       await optionsCommand('select', pane);
       const layout = await optionsCommand('snapshot');
       assert.equal(layout.activeId, name, 'options active category');
@@ -2105,9 +2136,32 @@ try {
     await waitForValue(youtubeContext, youtubeMode, value => value === 'video', 'explicit direct-video selection did not authorize');
     await command('browsingContext.reload', { context: youtubeContext, wait: 'complete' });
     await waitForValue(youtubeContext, `Boolean(${youtubeGate}?.querySelector('#watch')?.getClientRects().length)`, Boolean, 'reload unexpectedly restored a document-only video selection');
+    await navigateTo(youtubeContext, '/youtube-fixture/');
+    await waitForValue(youtubeContext, `Boolean(${youtubeGate}?.querySelector('#continue')?.getClientRects().length && !${youtubeGate}.querySelector('#continue').disabled)`, Boolean, 'YouTube override unavailable');
+    const ytDuration = `${youtubeGate}.querySelector('#duration')`;
+    const ytOptions = JSON.parse(await evaluate(youtubeContext, `JSON.stringify(Array.from(${ytDuration}.options, option => Number(option.value)))`));
+    assert.ok(ytOptions.includes(60000) && ytOptions.length > 1, 'YouTube should offer shorter durations');
+    await evaluate(youtubeContext, `${ytDuration}.focus(); true`);
+    await typeText(youtubeContext, '\uE011'); // WebDriver Home selects the shortest duration.
+    await typeText(youtubeContext, '\uE004'); // Tab commits the selection.
+    assert.equal(await evaluate(youtubeContext, `${ytDuration}.value`), '60000');
+    await youtubeClick('#continue');
+    const ytPrompt = await waitForValue(youtubeContext, `${youtubeGate}.querySelector('.prompt')?.textContent`,
+      value => typeof value === 'string' && value.split(' ').length === 10, 'YouTube challenge did not start');
+    assert.match(await evaluate(youtubeContext, `${youtubeGate}.querySelector('#duration-summary').textContent`), /1 minute/);
+    await typeText(youtubeContext, ytPrompt);
+    await waitForValue(youtubeContext, `${youtubeGate}.querySelector('#start').disabled`, value => value === false,
+      'YouTube challenge did not finish', 8_000);
+    assert.equal(await evaluate(youtubeContext, youtubeMode), '', 'YouTube must wait for explicit start');
+    await youtubeClick('#start');
+    await waitForValue(youtubeContext, youtubeMode, value => value === 'full', 'YouTube browsing did not start');
+    const finishButton = "document.querySelector('[role=group][aria-label^=\"Browsing,\"]')?.shadowRoot?.querySelector('button')";
+    await waitForValue(youtubeContext, `Boolean(${finishButton}?.getClientRects().length)`, Boolean, 'YouTube finish action missing');
+    await clickElement(youtubeContext, finishButton);
+    await waitForValue(youtubeContext, youtubeMode, value => value === '', 'YouTube early finish did not cover browsing');
     await command('browsingContext.close', { context: youtubeContext });
     await command('browsingContext.activate', { context: primary });
-    console.log('PASS YouTube fixture: early coverage, native search, trusted single-video selection, recommendation suppression, unrelated-video restriction and document-only reload');
+    console.log('PASS YouTube fixture: early coverage, intentional video, route restriction, duration selection and early finish');
   }
 
   if (!optionsOnly) {
@@ -2537,6 +2591,44 @@ try {
   console.log('PASS full expiry: forbidden active routes in both tabs covered without refreshing');
 
   await command('browsingContext.activate', { context: primary });
+  // Offer multiple choices without making the existing expiry test wait minutes.
+  async function fixtureBrowseSeconds(seconds) {
+    await evaluate(primary, `document.dispatchEvent(new CustomEvent('antiscroll-smoke-browse-seconds', { detail: ${seconds} })); true`);
+    await waitForValue(primary, "document.documentElement.getAttribute('data-smoke-browse-seconds')",
+      value => value === String(seconds), 'fixture browsing maximum was not saved');
+    await delay(100);
+  }
+  await fixtureBrowseSeconds(120);
+  const igDuration = `${gateShadow}.querySelector('.challenge-duration select')`;
+  await waitForValue(primary, `Boolean(${igDuration}?.getClientRects().length && !${continueControl}?.disabled)`,
+    Boolean, 'Instagram duration selection unavailable');
+  assert.deepEqual(JSON.parse(await evaluate(primary, `JSON.stringify(Array.from(${igDuration}.options, option => Number(option.value)))`)),
+    [60000, 120000], 'Instagram duration options should respect the configured maximum');
+  await evaluate(primary, `${igDuration}.focus(); true`);
+  await typeText(primary, '\uE011'); // Home selects one minute.
+  await typeText(primary, '\uE004'); // Tab commits the selection.
+  assert.equal(await evaluate(primary, `${igDuration}.value`), '60000');
+  await clickElement(primary, continueControl);
+  const selectedPrompt = await waitForValue(primary, `${gateShadow}.getElementById('antiscroll-typing-prompt')?.textContent`,
+    value => typeof value === 'string' && value.split(' ').length === 10, 'selected-duration challenge did not start');
+  assert.match(await evaluate(primary, `${gateShadow}.querySelector('.challenge-duration-summary').textContent`), /1 minute/);
+  await typeText(primary, selectedPrompt);
+  await waitForValue(primary, `${startControl}.disabled`, value => value === false, 'selected-duration challenge did not finish', 8_000);
+  assert.equal((await readAuthorization(primary)).visible, false, 'selection must still require explicit start');
+  await clickElement(primary, startControl);
+  const selectedGrant = await waitForAuthorization(primary, state => state.visible && Number.isSafeInteger(state.stored?.fullDeadline),
+    'selected-duration grant did not start');
+  assert.equal(selectedGrant.stored.fullDurationMs, 60000);
+  await waitForAuthorization(secondary, state => state.stored?.fullDeadline === selectedGrant.stored.fullDeadline,
+    'selected duration was not shared');
+  const finishButton = "document.querySelector('[role=group][aria-label^=\"Browsing,\"]')?.shadowRoot?.querySelector('button')";
+  await waitForValue(primary, `Boolean(${finishButton}?.getClientRects().length)`, Boolean, 'Instagram finish action missing');
+  await clickElement(primary, finishButton);
+  await waitForAuthorization(primary, state => !state.visible && state.stored?.fullDeadline === null, 'Instagram early finish did not cover browsing');
+  await waitForAuthorization(secondary, state => !state.visible && state.stored?.fullDeadline === null, 'Instagram early finish did not propagate');
+  await fixtureBrowseSeconds(4);
+  console.log('PASS Instagram duration selection: bounded choice, explicit start, shared deadline and early finish');
+
   await navigateTo(primary, '/');
   await waitForAuthorization(primary, state => state.path === '/' && !state.visible && state.stored?.dmMode === 'BLOCKED', 'manual send option needs a paused home page');
   const messageControl = gateControl('I want to send a message');

@@ -30,19 +30,38 @@
     return Object.freeze({ version: 1, day: saved.day, count: saved.count });
   }
 
-  function policy(settings, count, day = null) {
+  function policy(settings, count, day = null, mode = null) {
     const normalized = AntiScrollSettings.normalize(settings);
     if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("Invalid override count");
     const tier = normalized.frictionEnabled ? Math.min(count + 1, 4) : 1;
     const floor = normalized.frictionEnabled ? normalized.frictionLevels[tier - 1] : null;
-    return Object.freeze({ day, count, tier, enabled: normalized.frictionEnabled,
-      wordCount: Math.max(normalized.wordCount, floor?.wordCount ?? 0),
-      waitSeconds: Math.max(normalized.waitSeconds, floor?.waitSeconds ?? 0) });
+    mode = AntiScrollSettings.challengeModes.includes(mode) ? mode : normalized.challengeMode;
+    return Object.freeze({ day, count, tier, mode, enabled: normalized.frictionEnabled,
+      wordCount: mode === "typing" ? Math.max(normalized.wordCount, floor?.wordCount ?? 0) : 0,
+      waitSeconds: mode === "typing" ? Math.max(normalized.waitSeconds, floor?.waitSeconds ?? 0) :
+        Math.max(normalized.pauseSeconds, tier > 1 ? floor?.waitSeconds ?? 0 : 0) });
   }
 
   function stricter(required, existing) {
     return !existing || required.wordCount > existing.wordCount || required.waitSeconds > existing.waitSeconds;
   }
 
-  globalThis.AntiScrollFriction = Object.freeze({ dayKey, ledgerFor, policy, stricter });
+  // Include the exact available maximum, even when a daily allowance leaves
+  // less than one minute. Options and grants use integer milliseconds.
+  function durationOptions(maxMs, remainingMs = Infinity) {
+    if (!Number.isSafeInteger(maxMs) || maxMs <= 0 ||
+        !(remainingMs === Infinity || Number.isSafeInteger(remainingMs) && remainingMs > 0)) return [];
+    const limit = Math.min(maxMs, remainingMs);
+    return [...new Set([60_000, 180_000, 300_000, limit].filter(ms => ms <= limit))].sort((a, b) => a - b);
+  }
+
+  function selectedDuration(value, options) {
+    // Old content scripts may omit the choice. Explicit invalid values never
+    // fall back to a longer grant.
+    if (!options.length) return null;
+    if (value === undefined) return options[options.length - 1];
+    return Number.isSafeInteger(value) && options.includes(value) ? value : null;
+  }
+
+  globalThis.AntiScrollFriction = Object.freeze({ dayKey, ledgerFor, policy, stricter, durationOptions, selectedDuration });
 })();

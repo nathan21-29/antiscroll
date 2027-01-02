@@ -294,3 +294,131 @@ test('failed history read cannot be turned into an empty overwrite by settings c
   assert.equal(await tracker.clear(), true);
   assert.equal((await tracker.snapshot()).enabled, true);
 });
+
+test('habit episodes distinguish abandonment, starts, early finish, expiry and repeats', async () => {
+  const h = harness(), t = h.tracker;
+  await t.ready;
+  await t.habit('instagram', 'attempt', 'private-episode', { private: true });
+  await t.habit('instagram', 'attempt', 'a');
+  await t.habit('instagram', 'attempt', 'a');
+  await t.habit('instagram', 'abandon', 'a');
+  await t.habit('instagram', 'abandon', 'a');
+  await t.habit('instagram', 'attempt', 'b');
+  await t.habit('instagram', 'start', 'b', { selectedMs: 300000 });
+  await t.habit('instagram', 'start', 'b', { selectedMs: 300000 });
+  await t.habit('instagram', 'abandon', 'b');
+  await t.habit('instagram', 'early-finish', 'b');
+  await t.habit('instagram', 'expire', 'b');
+  h.advance(U.repeatWindowMs);
+  await t.habit('instagram', 'attempt', 'c');
+  await t.habit('instagram', 'start', 'c', { selectedMs: 60000 });
+  await t.habit('instagram', 'expire', 'c');
+  h.advance(U.repeatWindowMs + 1);
+  await t.habit('instagram', 'attempt', 'd');
+  await t.habit('instagram', 'start', 'd');
+  await t.habit('youtube', 'attempt', 'e');
+  const s = await t.snapshot();
+  assert.deepEqual(s.days[s.today].instagram.habit, {
+    attempts: 4, abandonments: 1, starts: 3, earlyFinishes: 1, expiries: 1, repeatStarts: 1,
+    selectedMs: 360000, selectedSessions: 2, foregroundMs: 0, measuredSessions: 0,
+    unresolved: 0, observed: true,
+  });
+  assert.equal(s.days[s.today].youtube.habit.unresolved, 1);
+  assert.equal(s.habitTracking.sinceDay, s.today);
+  assert.doesNotMatch(JSON.stringify(h.writes), /private-episode|"[abcde]"/);
+});
+
+test('habit foreground follows the grant across tabs and excludes unrelated modes and private tabs', async () => {
+  const h = harness(), t = h.tracker;
+  await t.ready;
+  await t.habit('youtube', 'attempt', 'grant');
+  await t.habit('youtube', 'start', 'grant', { selectedMs: 5000 });
+  t.focus(1); t.activate(1, 11); t.activate(2, 22);
+  expose(t, 11, 'youtube', 'recreational', { sessionId: 'grant', deadline: h.time + 5000 });
+  expose(t, 22, 'youtube', 'recreational', { sessionId: 'grant', deadline: h.time + 5000 });
+  h.advance(1000); t.focus(2);
+  h.advance(1500); t.setTab(22, { site: 'youtube', mode: 'recreational', sessionId: 'grant', private: true });
+  t.view(22, { site: 'youtube', mode: 'recreational', visible: true, exposed: true });
+  h.advance(1000); t.focus(1);
+  h.advance(500); await t.habit('youtube', 'early-finish', 'grant');
+  h.advance(1000);
+  const s = await t.snapshot(), habit = s.days[s.today].youtube.habit;
+  assert.equal(habit.foregroundMs, 3000);
+  assert.equal(habit.measuredSessions, 1);
+  assert.equal(habit.selectedMs, 5000);
+  assert.equal(s.days[s.today].youtube.foreground.recreational, 4000);
+});
+
+test('cross-midnight resolution updates the original day and foreground splits by local day', async () => {
+  const start = new Date(2026, 11, 31, 23, 59, 59, 500).getTime();
+  const h = harness(start), t = h.tracker;
+  await t.ready;
+  await t.habit('instagram', 'attempt', 'cross');
+  h.advance(750);
+  await t.habit('instagram', 'start', 'cross', { selectedMs: 5000 });
+  t.focus(1); t.activate(1, 1);
+  expose(t, 1, 'instagram', 'recreational', { sessionId: 'cross' });
+  h.advance(1000);
+  const s = await t.snapshot();
+  assert.equal(s.days['2026-12-31'].instagram.habit.unresolved, 0);
+  assert.equal(s.days['2026-12-31'].instagram.habit.attempts, 1);
+  assert.equal(s.days['2027-01-01'].instagram.habit.starts, 1);
+  assert.equal(s.days['2027-01-01'].instagram.habit.foregroundMs, 1000);
+  assert.equal(s.days['2027-01-01'].instagram.habit.measuredSessions, 1);
+});
+
+test('habit duration follows the start cohort across midnight while ordinary foreground splits', async () => {
+  const start = new Date(2026, 11, 31, 23, 59, 59, 500).getTime();
+  const h = harness(start), t = h.tracker;
+  await t.ready;
+  await t.habit('instagram', 'attempt', 'cross');
+  await t.habit('instagram', 'start', 'cross', { selectedMs: 5000 });
+  t.focus(1); t.activate(1, 1);
+  expose(t, 1, 'instagram', 'recreational', { sessionId: 'cross' });
+  h.advance(1000);
+  const s = await t.snapshot();
+  assert.equal(s.days['2026-12-31'].instagram.habit.foregroundMs, 1000);
+  assert.equal(s.days['2026-12-31'].instagram.habit.measuredSessions, 1);
+  assert.equal(s.days['2027-01-01'].instagram.habit.foregroundMs, 0);
+  assert.equal(s.days['2026-12-31'].instagram.foreground.recreational, 500);
+  assert.equal(s.days['2027-01-01'].instagram.foreground.recreational, 500);
+});
+
+test('clear and disabling discard transient episodes without charging old sessions again', async () => {
+  const h = harness(), t = h.tracker;
+  await t.ready;
+  await t.habit('instagram', 'attempt', 'old');
+  await t.habit('instagram', 'start', 'old', { selectedMs: 5000 });
+  t.focus(1); t.activate(1, 1);
+  expose(t, 1, 'instagram', 'recreational', { sessionId: 'old' });
+  h.advance(1000); await t.clear();
+  h.advance(1000); await t.habit('instagram', 'expire', 'old');
+  let s = await t.snapshot();
+  assert.equal(s.days[s.today].instagram.habit.foregroundMs, 0);
+  assert.equal(s.days[s.today].instagram.habit.expiries, 0);
+  assert.equal(s.habitTracking.sinceDay, null);
+  await t.habit('instagram', 'attempt', 'new');
+  await t.setEnabled(false);
+  await t.habit('instagram', 'start', 'new');
+  await t.setEnabled(true);
+  await t.habit('instagram', 'expire', 'new');
+  s = await t.snapshot();
+  assert.equal(s.days[s.today].instagram.habit.unresolved, 1);
+  assert.equal(s.days[s.today].instagram.habit.starts, 0);
+});
+
+test('legacy history has no inferred habit data and malformed counters are discarded', () => {
+  const now = new Date(2026, 11, 31, 12).getTime();
+  const normalized = U.normalize({ version: 1, habitSinceDay: '2099-01-01', days: {
+    '2026-12-31': { instagram: { foreground: { recreational: 2000 }, outcomes: { override: 3 },
+      habit: { attempts: -1, starts: 2, selectedMs: '500', observed: true, secret: 'no' } } },
+    '2026-12-30': { youtube: { playbackMs: 200 } },
+  } }, now);
+  assert.equal(normalized.habitSinceDay, null);
+  assert.equal(normalized.days['2026-12-31'].instagram.habit.attempts, 0);
+  assert.equal(normalized.days['2026-12-31'].instagram.habit.starts, 2);
+  assert.equal(normalized.days['2026-12-31'].instagram.habit.selectedMs, 0);
+  assert.equal(normalized.days['2026-12-30'].youtube.habit.observed, false);
+  assert.equal(normalized.days['2026-12-31'].instagram.outcomes.override, 3);
+  assert.doesNotMatch(JSON.stringify(normalized), /secret/);
+});

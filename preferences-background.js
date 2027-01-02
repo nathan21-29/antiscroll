@@ -21,7 +21,7 @@
     throw new Error("Unable to generate a unique theme ID");
   }
 
-  async function update(operation) {
+  async function updateTheme(operation) {
     try {
       if (!operation || typeof operation !== "object") return fail("invalid");
       const result = await browser.storage.local.get(T.STORAGE_KEY);
@@ -62,12 +62,46 @@
     }
   }
 
+  async function updateSettings(changes) {
+    const { settings } = await browser.storage.local.get("settings");
+    const current = AntiScrollSettings.normalize(settings);
+    const patch = Object.fromEntries(Object.entries(changes ?? {})
+      .filter(([key]) => Object.hasOwn(current, key)));
+    const next = AntiScrollSettings.normalize({ ...current, ...patch });
+    if (Object.keys(patch).length) await browser.storage.local.set({ settings: next });
+    return { settings: next };
+  }
+
+  async function importProfile(value) {
+    let profile;
+    try {
+      profile = AntiScrollProfile.validate(value);
+    } catch {
+      return { ok: false, error: "Invalid or unsupported settings profile." };
+    }
+    try {
+      const stored = await browser.storage.local.get(T.STORAGE_KEY);
+      const version = stored?.[T.STORAGE_KEY]?.version;
+      if (version != null && version !== T.VERSION) return fail("version");
+      const { settings, themes } = profile;
+      await browser.storage.local.set({ settings, [T.STORAGE_KEY]: themes });
+      return { ok: true, settings, themes };
+    } catch {
+      return { ok: false, error: "Unable to import the settings profile. Please try again." };
+    }
+  }
+
   browser.runtime.onMessage.addListener((message, sender) => {
-    if (message?.type !== "antiscroll:theme-update" || sender.id !== browser.runtime.id) return;
-    const page = browser.runtime.getURL("options/index.html");
-    if (sender.url !== page && !sender.url?.startsWith(`${page}#`)) return;
-    // Serialize the entire read/modify/write across all settings tabs.
-    const task = pending.then(() => update(message.operation));
+    if (!["antiscroll:settings-update", "antiscroll:theme-update", "antiscroll:profile-import"].includes(message?.type) ||
+        sender.id !== browser.runtime.id ||
+        sender.url?.split(/[?#]/, 1)[0] !== browser.runtime.getURL("options/index.html")) return;
+    // Serialize the whole read/modify/write across all settings tabs, including
+    // full profile replacement, so earlier edits cannot overwrite an import.
+    const task = pending.then(() => {
+      if (message.type === "antiscroll:settings-update") return updateSettings(message.changes);
+      if (message.type === "antiscroll:theme-update") return updateTheme(message.operation);
+      return importProfile(message.profile);
+    });
     pending = task.catch(() => {});
     return task;
   });

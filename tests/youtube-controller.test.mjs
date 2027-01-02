@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 
-function setup() {
+function setup({ challengeMode = "typing", cooldownUntil = null } = {}) {
   const events = new Map(), elements = new Map(), messages = [];
   class Video {
     constructor(src) { this.currentSrc=src; this.paused=true; this.ended=false; }
@@ -20,7 +20,8 @@ function setup() {
     createElement:()=>({style:{},textContent:""})
   };
   const el=s=>{
-    if (!elements.has(s)) elements.set(s,{hidden:false,value:"",disabled:false,style:{},addEventListener(){},replaceChildren(){},focus(){}});
+    if (!elements.has(s)) elements.set(s,{hidden:false,value:"",checked:false,disabled:false,style:{},listeners:new Map(),
+      addEventListener(name, fn){this.listeners.set(name, fn);},replaceChildren(){},focus(){}});
     return elements.get(s);
   };
   const gate={host:{isConnected:true},el,show(){},hide(){},mount(){}};
@@ -28,10 +29,10 @@ function setup() {
   const browser={runtime:{
     async sendMessage(m) {
       messages.push(m);
-      if (m.type === "yt:state") return {enabled:true,fullDeadline:null,remainingMs:1000,videoId};
+      if (m.type === "yt:state") return {enabled:true,fullDeadline:null,remainingMs:300000,videoId, cooldownUntil, durationOptionsMs:[60000,300000]};
       if (m.type === "yt:end") { videoId=null; return true; }
       if (m.type === "yt:select") { videoId=id; return true; }
-      if (m.type === "yt:challenge") return {id:"challenge1",prompt:"one two",policy:{waitSeconds:1}};
+      if (m.type === "yt:challenge") return {id:"challenge1",mode:challengeMode,prompt:challengeMode === "typing" ? "one two" : "",durationMs:m.durationMs,policy:{waitSeconds:1}};
       return true;
     },
     id:"test",onMessage:{addListener(fn){onMessage=fn;}}
@@ -86,4 +87,32 @@ test("peer invalidation hides only the matching challenge and countdown uses mon
   assert.equal(f.el("section").hidden,true);
   await f.el("#start").onclick({isTrusted:true});
   assert.equal(f.messages.some(m=>m.type==="yt:submit"),false);
+});
+
+test("a selected short session and planning confirmation require explicit elapsed start", async () => {
+  const f = setup({ challengeMode: "planning" }); await f.flush();
+  f.el("#duration").value = "60000";
+  await f.el("#continue").onclick({ isTrusted: true });
+  assert.equal(f.messages.find(m => m.type === "yt:challenge").durationMs, 60000);
+  assert.equal(f.el("#typing").hidden, true);
+  assert.equal(f.el("#plan-label").hidden, false);
+  f.setMono(1000);
+  await f.el("#start").onclick({ isTrusted: true });
+  assert.equal(f.messages.some(m => m.type === "yt:submit"), false);
+  f.el("#plan-confirm").checked = true;
+  f.el("#plan-confirm").listeners.get("change")({ isTrusted: false });
+  await f.el("#start").onclick({ isTrusted: true });
+  assert.equal(f.messages.some(m => m.type === "yt:submit"), false);
+  f.el("#plan-confirm").listeners.get("change")({ isTrusted: true });
+  await f.el("#start").onclick({ isTrusted: true });
+  assert.equal(f.messages.find(m => m.type === "yt:submit").input, "planned");
+});
+
+test("cooldown prevents recreational challenge and preserves exact-video access", async () => {
+  const f = setup({ cooldownUntil: Date.now() + 60000 }); await f.flush();
+  assert.equal(f.el("#continue").disabled, true);
+  assert.equal(f.el("#cooldown").hidden, false);
+  await f.el("#continue").onclick({ isTrusted: true });
+  assert.equal(f.messages.some(m => m.type === "yt:challenge"), false);
+  assert.equal(f.attrs.get("data-as-yt-open"), "video");
 });

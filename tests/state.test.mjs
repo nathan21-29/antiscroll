@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import '../shared/settings.js';
+import '../shared/friction.js';
 import '../shared/state.js';
 
 const { create, restore, transition, snapshot, nextDeadline } = globalThis.AntiScrollState;
