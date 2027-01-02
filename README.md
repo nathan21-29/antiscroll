@@ -18,13 +18,15 @@ Sometimes you open Instagram to reply to a friend and end up spending half an ho
 - **Messages first.** Open your inbox when unread DMs arrive and finish conversations during a configurable grace period.
 - **DM-only access.** Keep the home feed, Explore and general Reels browsing gated while allowing supported posts and reels shared in conversations.
 - **Start a conversation.** Choose **I want to send a message** on the pause screen for five minutes of DM-only access, renewed when an outgoing message is confirmed by the conversation UI.
-- **Intentional browsing.** Complete a typing challenge and a short wait to unlock a limited full-access session.
+- **Intentional browsing.** Complete your configured challenge and wait to unlock a limited full-access session.
 - **A calm pause screen.** An interactive particle globe and softly animated white lava-lamp background create a moment to reconsider opening Instagram.
 - **Shared access timers.** See the time remaining, with deadlines that follow you across tabs and survive refreshes.
 - **Intentional YouTube viewing.** Search and open an individual video deliberately, with distracting discovery surfaces restricted during intentional viewing. Unrestricted sessions use a separate daily allowance.
 - **Adaptive friction.** Repeated daily recreational overrides increase the required typing and wait across both sites. The schedule is configurable.
+- **Planned browsing breaks.** Choose a session duration up to your configured maximum and finish a break early from its countdown.
+- **Optional cooldowns and pauses.** Set escalating cooldowns between recreational sessions, or choose typing, quiet waiting, breathing guidance, or a deliberate session plan.
 - **Personal appearance.** Choose a theme preset or customize the extension's palette without interrupting an active challenge.
-- **Local usage dashboard.** Review aggregate foreground time, policy limits and explicit decisions. Collection is optional.
+- **Local usage dashboard.** Review aggregate foreground time, recreational attempts and outcomes, session lengths, repeat starts, policy limits and weekly trends. Collection is optional.
 - **Local by design.** Settings, challenge validation and access state stay on your device. No external services or telemetry are required.
 
 ## How it works
@@ -36,7 +38,8 @@ Sometimes you open Instagram to reply to a friend and end up spending half an ho
 | No unread DMs | Show the pause screen once the detector confirms the inbox is empty. |
 | Unread status unknown | Allow one bounded DM-only session while detection continues. |
 | Want to send a message | Choose **I want to send a message** to open DMs for five minutes. Sending a message renews the timer. |
-| Want to browse | Choose **Continue anyway**, complete the wait and typing challenge, then select **Start browsing**. |
+| Want to browse | Select a duration, choose **Continue anyway**, complete your configured challenge, then select **Start browsing**. |
+| Finish a break | Select **Finish browsing** on the access countdown. An enabled cooldown applies after expiry or early finish. |
 | Time runs out | Cover Instagram again in the current tab. |
 | Open YouTube | Search, explicitly select a video or complete the unrestricted browsing challenge. |
 | YouTube allowance exhausted | Intentional search and video selection remain available. |
@@ -44,6 +47,8 @@ Sometimes you open Instagram to reply to a friend and end up spending half an ho
 ## Getting started
 
 AntiScroll is currently an unsigned development beta for Zen Browser.
+
+For Chrome, see the [Manifest V3 port and installation instructions](chrome/README.md).
 
 1. Download or clone this repository.
 2. Open Zen and enter `about:debugging#/runtime/this-firefox` in the address bar.
@@ -65,7 +70,15 @@ Open **AntiScroll settings** from Zen's extensions menu to personalize the amoun
 | YouTube unrestricted window | 5 minutes | 1–3,600 seconds |
 | YouTube daily allowance | 30 minutes | 1–86,400 seconds |
 | Adaptive friction | Enabled | Four configurable tiers, or off |
+| Browsing cooldown | Off | Three configurable tiers (5, 10, 20 minutes by default), 60-minute reset interval |
+| Challenge style | Typing | Typing, quiet wait, breathing guidance, session planning |
+| Alternative pause | 10 seconds | 6–3,600 seconds |
 | Usage statistics | Enabled | On or off, clear history, 7/30/90-day retention |
+| Theme | bliss+ | 21 presets across five collections (AntiScroll originals, code editors, keycap sets, earth & warmth, and aquatic), or custom |
+
+The Theme pane includes nine Everyday Life palettes sampled from photographic color swatches. Earth & warmth includes Green Plum, Amber Toast, Strawberry Jam and Fig & Clay. Aquatic includes Moon Jelly, Blue Current, Violet Jelly, Glasswater and Deep Sea.
+
+Choose **Import & export** at the bottom of the settings navigation to download or restore an `antiscroll-profile.yaml` file. The profile includes saved preferences, the selected theme and all custom palettes. Each palette contains named color roles such as `bg`, `text` and `accent` with quoted six-digit hex values (for example, `accent: "#f0d3c9"`). Use the downloaded file as a template for editing, keeping its version, complete settings and YAML block structure. Import replaces the existing settings and custom theme library after confirmation. Usage history, access grants and enforcement counters are excluded from the profile.
 
 ## Privacy
 
