@@ -24,6 +24,7 @@
   let reliableAt = null;
   let countdown = null;
   let inboxHandoff = false;
+  let browsingEnded = false;
 
   async function send(type, fields = {}) {
     if (!current) return Promise.resolve(null);
@@ -32,12 +33,25 @@
   }
 
   const challenge = gate.mountChallenge({
-    start: () => send("challenge-start"),
+    start: durationMs => send("challenge-start", { durationMs }),
     cancel: (id, explicit = false) => send("challenge-cancel", { id, ...(explicit ? { explicit: true } : {}) }),
     submit: (id, input) => send("challenge-submit", { id, input }),
     startSend,
     leave: () => send("usage-leave"),
   });
+
+  async function finishFull(grant) {
+    if (!active || awaiting || access?.mode !== "FULL" || access.deadline !== grant.deadline) return false;
+    const result = await send("finish-full", { deadline: grant.deadline });
+    if (!result) return false;
+    if (access?.mode !== "FULL" || access.deadline === grant.deadline) browsingEnded = true;
+    if (validAccess(result)) acceptBroadcast(result);
+    else if (access?.mode === "FULL" && access.deadline === grant.deadline) {
+      beginRevalidation();
+      sync();
+    }
+    return true;
+  }
 
   async function startSend() {
     if (!active || awaiting || !gate.isCovered() || !access ||
@@ -155,7 +169,8 @@
       if (!gate.isCovered()) challenge.setAvailable(false);
       gate.setRecovery(null);
       navigation.reconcile({ ...access, mode: "BLOCKED", deadline: null });
-      cover("Your access window has ended.");
+      if (access.mode === "FULL") browsingEnded = true;
+      cover(browsingEnded ? "Your browsing session has ended." : "Your access window has ended.");
       if (!deadlineExpired) {
         deadlineExpired = true;
         sync();
@@ -173,7 +188,7 @@
       inboxHandoff = false;
       navigation.reconcile(access);
       gate.setRecovery(null);
-      cover("Take a moment before choosing to browse Instagram.");
+      cover(browsingEnded ? "Your browsing session has ended." : "Take a moment before choosing to browse Instagram.");
       challenge.setAvailable(true);
     } else if (navigation.reconcile(access)) {
       inboxHandoff = false;
@@ -186,7 +201,7 @@
       globalThis.AntiScrollUsageView?.update("instagram", usageMode, true);
       const durationMs = access.mode === "FULL" ? access.fullDurationMs : access.dmDurationMs;
       if (root && timedModes.has(access.mode) && Number.isFinite(durationMs) && durationMs > 0) {
-        if (!countdown) countdown = AntiScrollCountdown.mount(root);
+        if (!countdown) countdown = AntiScrollCountdown.mount(root, { onFinish: finishFull });
         countdown.update({ mode: access.mode, deadline: access.deadline, durationMs });
       } else countdown?.update(null);
     } else if (inboxHandoff) {
@@ -224,6 +239,8 @@
 
   function applyAccess(message) {
     if (instance === message.instance && message.revision < revision) return;
+    if (access?.mode === "FULL" && message.snapshot.mode !== "FULL") browsingEnded = true;
+    if (message.snapshot.mode === "FULL") browsingEnded = false;
     const deadline = message.snapshot.deadline ?? message.snapshot.nativeLeaseUntil ?? null;
     if (deadline !== localDeadline) {
       localDeadline = deadline;
@@ -233,6 +250,8 @@
     instance = message.instance;
     revision = message.revision;
     access = message.snapshot;
+    if (Array.isArray(access.durationOptionsMs)) challenge.setDurations?.(access.durationOptionsMs);
+    challenge.setCooldown?.(access.cooldownUntil ?? null);
     awaiting = false;
     reconcile();
   }

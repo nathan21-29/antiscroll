@@ -4,12 +4,59 @@
   const send = (type, data = {}) => browser.runtime.sendMessage({ type, ...data }).catch(() => null);
   const invalidated = new Set();
   let grant = null, timer = null, challenge = null, revision = 0, mode = null, playing = false, playbackElement = null, tickTimer = null, localReady = 0, lastHref = location.href, player = null, source = "", previousInput = "", challengeRequest = 0, requesting = false;
+  let countdown = null, countdownRoot = null, browsingEnded = false, planConfirmed = false;
+  let submitting = false, challengeError = "";
   const route = () => R.classify(location.href);
   function pause() { document.querySelectorAll("video").forEach(v => { if (!v.paused) v.pause(); }); }
   function setPlaying(element) {
     if (playbackElement === element) return;
     playbackElement = element; playing = !!element;
     send("yt:playback", { playing });
+  }
+  async function finishFull(session) {
+    if (grant?.fullDeadline !== session.deadline || session.deadline <= Date.now()) return false;
+    if (!await send("yt:finish", { deadline: session.deadline })) return false;
+    if (grant?.fullDeadline === session.deadline || !grant?.fullDeadline) {
+      browsingEnded = true;
+      grant = null;
+      render();
+    }
+    await refresh();
+    return true;
+  }
+  function updateCountdown(now) {
+    if (countdownRoot !== document.documentElement) {
+      countdown?.destroy(); countdown = null;
+      countdownRoot = document.documentElement;
+    }
+    if (grant?.fullDeadline > now && grant.fullDurationMs > 0 && countdownRoot) {
+      countdown ??= globalThis.AntiScrollCountdown?.mount(countdownRoot, { onFinish: finishFull });
+      countdown?.update({ mode: "YT_FULL", deadline: grant.fullDeadline, durationMs: grant.fullDurationMs });
+    } else countdown?.update(null);
+  }
+  function expireFull() {
+    browsingEnded = true;
+    grant = null;
+    render(); refresh();
+  }
+  function updateChallengeControls() {
+    const busy = requesting || !!challenge;
+    const cooldown = grant?.cooldownUntil > Date.now();
+    const unavailable = !grant?.remainingMs || cooldown || !!grant?.fullDeadline;
+    gate.el("#duration").disabled = busy || unavailable;
+    gate.el("#continue").disabled = busy || unavailable;
+    const message = gate.el("#cooldown");
+    if (message) {
+      message.hidden = !cooldown;
+      message.textContent = cooldown ? `Browsing is available again at ${new Date(grant.cooldownUntil).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}.` : "";
+    }
+    gate.setChallengeDuration?.(challenge?.durationMs ?? null);
+  }
+  function dismissChallenge() {
+    ++challengeRequest; requesting = false; challenge = null;
+    planConfirmed = false; submitting = false;
+    clearTimeout(tickTimer); gate.el("section").hidden = true;
+    updateChallengeControls();
   }
   function render() {
     const r = route(), now = Date.now();
@@ -18,11 +65,12 @@
     if (playbackElement && (next !== "video" && next !== "full" || r.kind !== "watch" ||
         playbackElement !== mainVideo() || playbackElement.paused || playbackElement.ended)) setPlaying(null);
     globalThis.AntiScrollUsageView?.update("youtube", next === "full" ? "recreational" : next ? "intentional-video" : "blocked", grant?.enabled !== false, playing);
+    updateCountdown(now);
     if (next === mode && next !== null) {
       document.documentElement?.setAttribute("data-as-yt-open", next);
       gate.hide();
       clearTimeout(timer);
-      if (grant?.fullDeadline > now) timer = setTimeout(() => { grant = null; render(); refresh(); }, grant.fullDeadline-now);
+      if (grant?.fullDeadline > now) timer = setTimeout(expireFull, grant.fullDeadline-now);
       return;
     }
     if ((mode === "video" || mode === "full") && !next) { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); }
@@ -34,26 +82,30 @@
     } else {
       document.documentElement?.removeAttribute("data-as-yt-open"); pause(); gate.show();
       gate.el("#watch").hidden = r.kind !== "watch";
+      if (gate.el("#status")) gate.el("#status").textContent = challengeError || (browsingEnded ? "Your browsing session has ended." : "Choose a video or search intentionally.");
     }
     clearTimeout(timer);
-    if (grant?.fullDeadline > now) timer = setTimeout(() => { grant = null; render(); refresh(); }, grant.fullDeadline - now);
+    if (grant?.fullDeadline > now) timer = setTimeout(expireFull, grant.fullDeadline - now);
   }
   async function refresh() {
     const token = ++revision, result = await send("yt:state");
     if (token !== revision) return;
     if (!result) {
       grant = null;
+      updateChallengeControls();
       render();
       return;
     }
+    if (grant?.fullDeadline && !result.fullDeadline) browsingEnded = true;
+    if (result.fullDeadline > Date.now()) browsingEnded = false;
     grant = result;
-    if ((result.fullDeadline > Date.now() || result.enabled === false) && (challenge || requesting)) {
-      ++challengeRequest; requesting = false; challenge = null;
-      gate.el("section").hidden = true; clearTimeout(tickTimer);
+    if ((result.fullDeadline > Date.now() || result.enabled === false || result.cooldownUntil > Date.now()) && (challenge || requesting)) {
+      dismissChallenge();
     }
     globalThis.AntiScrollUsageView?.refresh();
     gate.el("#budget").textContent = "Daily browsing remaining: " + Math.ceil((result.remainingMs || 0)/60000) + " min";
-    gate.el("#continue").disabled = requesting || !result.remainingMs || !!result.fullDeadline;
+    if (Array.isArray(result.durationOptionsMs)) gate.setDurations?.(result.durationOptionsMs);
+    updateChallengeControls();
     render();
   }
   async function select(url) {
@@ -78,18 +130,49 @@
   }, true);
   gate.el("#watch").onclick = e => { if (e.isTrusted) select(location.href); };
   gate.el("#leave").onclick = async e => { if (!e.isTrusted) return; await send("yt:leave"); location.href = "about:blank"; };
-  gate.el("#continue").onclick = async e => { if (!e.isTrusted || requesting) return;
+  gate.el("#continue").onclick = async e => { if (!e.isTrusted || requesting || grant?.cooldownUntil > Date.now()) return;
     const request = ++challengeRequest;
-    requesting = true; gate.el("#continue").disabled = true;
-    const result = await send("yt:challenge");
+    challengeError = "";
+    requesting = true; updateChallengeControls();
+    const durationMs = Number(gate.el("#duration").value);
+    const result = await send("yt:challenge", durationMs > 0 ? { durationMs } : {});
     if (request !== challengeRequest) return;
     requesting = false;
-    gate.el("#continue").disabled = false;
-    challenge = result; if (!challenge || invalidated.has(challenge.id)) { challenge = null; return; }
-    localReady = performance.now() + challenge.policy.waitSeconds * 1000;
-    gate.el("section").hidden = false; previousInput = "";
-    gate.el("#typing").value = ""; showPrompt(); gate.el("#typing").disabled = false; tick(); gate.el("#typing").focus();
+    challenge = result;
+    if (!challenge || invalidated.has(challenge.id)) {
+      challenge = null; challengeError = "Unable to start a browsing challenge. Choose a duration and try again.";
+      updateChallengeControls(); render(); refresh(); return;
+    }
+    updateChallengeControls();
+    displayChallenge();
   };
+  function displayChallenge() {
+    localReady = performance.now() + challenge.policy.waitSeconds * 1000;
+    gate.el("section").hidden = false;
+    previousInput = ""; planConfirmed = false; submitting = false;
+    const typing = !challenge.mode || challenge.mode === "typing";
+    const planning = challenge.mode === "planning";
+    gate.el(".prompt").hidden = !typing;
+    const input = gate.el("#typing");
+    input.hidden = !typing; input.disabled = !typing; input.value = "";
+    gate.el("#alternative").hidden = typing;
+    gate.el("#plan-label").hidden = !planning;
+    gate.el("#plan-confirm").checked = false;
+    const copy = challenge.mode === "breathing" ? "If you like, breathe in slowly and let your breath out gently while you wait." :
+      planning ? "Decide what you intend to browse and when you will stop." : "Take a quiet moment before browsing.";
+    gate.el("#alternative-copy").textContent = copy;
+    if (typing) { showPrompt(); input.focus(); }
+    else if (planning) gate.el("#plan-confirm").focus();
+    else gate.el("#cancel").focus();
+    tick();
+  }
+  function completedInput() {
+    if (!challenge) return null;
+    if (challenge.mode === "planning") return planConfirmed ? "planned" : null;
+    if (["wait", "breathing"].includes(challenge.mode)) return "";
+    const input = gate.el("#typing").value;
+    return input === challenge.prompt ? input : null;
+  }
   function showPrompt() {
     const prompt = gate.el(".prompt"), input = gate.el("#typing").value;
     if (!challenge) return;
@@ -105,11 +188,12 @@
     if (!challenge) return;
     const left = Math.max(0, Math.ceil((localReady-performance.now())/1000));
     gate.el("#timer").textContent = (challenge.policy?.tier > 1 ? "Additional friction for repeated browsing. " : "") + (left ? "Wait " + left + " seconds" : "Wait complete");
-    gate.el("#start").disabled = left > 0 || gate.el("#typing").value !== challenge.prompt;
+    gate.el("#start").disabled = submitting || left > 0 || completedInput() === null;
     clearTimeout(tickTimer);
     if (left) tickTimer = setTimeout(tick, 200);
   }
   gate.el("#typing").addEventListener("input", e => {
+    if (challenge?.mode && challenge.mode !== "typing") return;
     const input = gate.el("#typing");
     if (!e.isTrusted || (!e.isComposing && (input.value.length > previousInput.length + 1 || /paste|drop|replacement/i.test(e.inputType || "")))) input.value = previousInput;
     previousInput = input.value;
@@ -117,22 +201,32 @@
     if (challenge && gate.el("#typing").value === challenge.prompt) gate.el("#typing").disabled = true;
     tick();
   });
+  gate.el("#plan-confirm").addEventListener("change", e => {
+    if (!e.isTrusted || challenge?.mode !== "planning") return;
+    planConfirmed = gate.el("#plan-confirm").checked === true;
+    tick();
+  });
   for (const event of ["paste", "drop", "beforeinput"]) gate.el("#typing").addEventListener(event, e => {
     if (event !== "beforeinput" || /paste|drop|replacement/i.test(e.inputType || "")) e.preventDefault();
   });
-  gate.el("#cancel").onclick = e => { if (!e.isTrusted) return; const cancelledId = challenge?.id; ++challengeRequest; challenge = null; gate.el("section").hidden = true; send("yt:cancel", { id:cancelledId, explicit:true }); };
+  gate.el("#cancel").onclick = e => { if (!e.isTrusted) return; const cancelledId = challenge?.id; dismissChallenge(); send("yt:cancel", { id:cancelledId, explicit:true }); };
   gate.el("#start").onclick = async e => { if (!e.isTrusted) return;
-    if (!challenge) return;
+    const input = completedInput();
+    if (!challenge || submitting || input === null || performance.now() < localReady) return;
     const id = challenge.id;
-    const result = await send("yt:submit", { id, input:gate.el("#typing").value });
+    submitting = true; tick();
+    const result = await send("yt:submit", { id, input });
     if (challenge?.id !== id) { if (result === true) refresh(); return; }
     if (result?.replacement) {
       challenge = result.replacement;
-      localReady = performance.now() + challenge.policy.waitSeconds * 1000;
-      gate.el("#typing").value = ""; previousInput = ""; showPrompt(); gate.el("#typing").disabled = false; tick(); return;
+      updateChallengeControls();
+      displayChallenge(); return;
     }
     if (result === true) {
-      challenge = null; gate.el("section").hidden = true; refresh();
+      dismissChallenge(); refresh();
+    } else {
+      dismissChallenge(); challengeError = "The browsing challenge could not be completed. Choose a duration and try again.";
+      render(); refresh();
     }
   };
   browser.runtime.onMessage.addListener((m, sender) => {
@@ -141,17 +235,23 @@
       invalidated.add(m.id);
       if (invalidated.size > 32) invalidated.delete(invalidated.values().next().value);
       if (challenge?.id === m.id) {
-        ++challengeRequest; requesting = false; challenge = null;
-        gate.el("section").hidden = true; clearTimeout(tickTimer);
+        dismissChallenge();
       }
     }
-    if (m?.type === "yt:refresh") { ++revision; grant = null; render(); refresh(); }
+    if (m?.type === "yt:refresh") {
+      ++revision;
+      if (!["policy", "route"].includes(m.reason)) {
+        if (grant?.fullDeadline) browsingEnded = true;
+        grant = null;
+      }
+      render(); refresh();
+    }
   });
   function navigation() {
     if (location.href !== lastHref) {
-      lastHref = location.href; ++challengeRequest; requesting = false;
+      lastHref = location.href;
       if (challenge) send("yt:cancel", {id:challenge.id});
-      challenge = null; gate.el("section").hidden = true;
+      dismissChallenge();
     }
     render(); refresh();
   }

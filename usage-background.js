@@ -7,6 +7,11 @@
     const U = AntiScrollUsage;
     const tabs = new Map();
     const seen = new Set();
+    // Identities never leave memory. A bounded lifecycle cache deduplicates
+    // retries and links foreground intervals to grants across tabs.
+    const episodes = new Map();
+    const lastEnds = new Map();
+    const episodeLimit = 2048;
     const checkpointMs = 15000;
     const maximumGapMs = 30000;
     let data = U.normalize(null, now());
@@ -69,11 +74,13 @@
       const tab = tabs.get(tabId);
       if (!loaded || !enabled || !tab || tab.private || !tab.visible || !tab.exposed ||
           (tab.deadline !== null && time >= tab.deadline)) return null;
-      return { tabId, site: tab.site, mode: tab.viewMode, playing: tab.playing === true };
+      return { tabId, site: tab.site, mode: tab.viewMode, playing: tab.playing === true,
+        sessionId: tab.viewMode === "recreational" ? tab.sessionId : null };
     }
 
     function same(a, b) {
-      return a && b && a.tabId === b.tabId && a.site === b.site && a.mode === b.mode && a.playing === b.playing;
+      return a && b && a.tabId === b.tabId && a.site === b.site && a.mode === b.mode &&
+        a.playing === b.playing && a.sessionId === b.sessionId;
     }
 
     function flush(time) {
@@ -88,6 +95,12 @@
           retentionDay = U.dayKey(time);
         }
         U.recordInterval(data, interval.site, interval.mode, interval.start, end, interval.playing);
+        const episode = interval.sessionId && episodes.get(JSON.stringify([interval.site, interval.sessionId]));
+        if (episode?.state === "started") {
+          if (U.recordHabitForeground(data, interval.site, interval.start, end, !episode.measured, episode.startDay)) {
+            episode.measured = true;
+          }
+        }
         persist();
       }
       interval = null;
@@ -117,10 +130,13 @@
       const old = tabs.get(tabId);
       const allowedModes = [...new Set([spec.mode, ...(Array.isArray(spec.allowedModes) ? spec.allowedModes : [])])]
         .filter(mode => U.modes.includes(mode));
+      const sessionId = spec.private !== true && typeof spec.sessionId === "string" &&
+        spec.sessionId.length > 0 && spec.sessionId.length <= 200 ? spec.sessionId : null;
       const unchanged = old && old.site === spec.site && old.mode === spec.mode &&
-        JSON.stringify(old.allowedModes) === JSON.stringify(allowedModes) && old.private === (spec.private === true);
+        JSON.stringify(old.allowedModes) === JSON.stringify(allowedModes) && old.private === (spec.private === true) &&
+        old.sessionId === sessionId;
       tabs.set(tabId, { site: spec.site, mode: spec.mode, private: spec.private === true,
-        allowedModes, viewMode: unchanged ? old.viewMode : null,
+        allowedModes, sessionId, viewMode: unchanged ? old.viewMode : null,
         deadline: Number.isSafeInteger(spec.deadline) && spec.deadline >= 0 ? spec.deadline : null,
         visible: unchanged ? old.visible : false, exposed: unchanged ? old.exposed : false,
         playing: unchanged ? old.playing : false, documentId: old?.site === spec.site ? old.documentId : null });
@@ -183,12 +199,50 @@
       await persist();
     }
 
+    async function habit(site, event, id, options = {}) {
+      await ready;
+      if (!enabled || options?.private === true || !U.sites.includes(site) ||
+          !["attempt", "abandon", "start", "early-finish", "expire"].includes(event) ||
+          typeof id !== "string" || !id.length || id.length > 200) return;
+      const key = JSON.stringify([site, id]);
+      let episode = episodes.get(key);
+      if ((event === "attempt" && episode) ||
+          (event === "abandon" && episode?.state !== "attempted") ||
+          (event === "start" && episode && episode.state !== "attempted") ||
+          (["early-finish", "expire"].includes(event) && episode?.state !== "started")) return;
+      const time = now();
+      // Split any live foreground interval before changing the session state.
+      flush(time);
+      if (!episode) {
+        episode = { state: null, attemptDay: null, startDay: null, measured: false };
+        episodes.set(key, episode);
+        if (episodes.size > episodeLimit) episodes.delete(episodes.keys().next().value);
+      }
+      const lastEnd = lastEnds.get(site);
+      const repeat = event === "start" && Number.isSafeInteger(lastEnd) &&
+        time >= lastEnd && time - lastEnd <= U.repeatWindowMs;
+      U.recordHabit(data, site, event, time, { attemptDay: episode.attemptDay,
+        selectedMs: options?.selectedMs, repeat });
+      if (event === "attempt") { episode.state = "attempted"; episode.attemptDay = U.dayKey(time); }
+      if (event === "abandon") episode.state = "abandoned";
+      if (event === "start") { episode.state = "started"; episode.startDay = U.dayKey(time); }
+      if (["early-finish", "expire"].includes(event)) {
+        episode.state = "ended";
+        lastEnds.set(site, time);
+      }
+      reconcile();
+      await persist();
+    }
+
+    function resetHabitMemory() { episodes.clear(); lastEnds.clear(); }
+
     async function setEnabled(value) {
       await ready;
       const next = storageReadable && value === true;
       if (enabled === next) return;
       flush(now());
       enabled = next;
+      resetHabitMemory();
       reconcile();
     }
 
@@ -204,6 +258,7 @@
       const changedRetention = retention !== nextRetention;
       retention = nextRetention;
       enabled = nextEnabled;
+      if (!enabled) resetHabitMemory();
       let saved = null;
       if (changedRetention) {
         // Prune the in-memory and durable copies immediately. Increasing the
@@ -219,6 +274,7 @@
       await ready;
       flush(now());
       data = U.normalize(null, now(), retention);
+      resetHabitMemory();
       const saving = persist(true);
       reconcile();
       const saved = await saving;
@@ -243,7 +299,7 @@
     }
 
     return Object.freeze({ ready, setTab, view, resetView, removeTab, focus, activate, closeWindow,
-      outcome, setEnabled, setPreferences, clear, snapshot, hasTab: id => tabs.has(id), setPlayback(tabId, playing, documentId = null) {
+      outcome, habit, setEnabled, setPreferences, clear, snapshot, hasTab: id => tabs.has(id), setPlayback(tabId, playing, documentId = null) {
         const tab = tabs.get(tabId);
         if (tab?.site !== "youtube" || (tab.documentId && documentId && tab.documentId !== documentId)) return;
         tab.playing = playing === true && tab.visible && tab.exposed && activeTabs.get(focusedWindow) === tabId
@@ -330,7 +386,8 @@
       if (typeof AntiScrollRecreation !== "undefined") await AntiScrollRecreation.ready;
       const policy = typeof AntiScrollRecreation !== "undefined"
         ? await AntiScrollRecreation.policy({ private: false, now: Date.now() }) : null;
-      return { ...result, policy };
+      const cooldown = globalThis.AntiScrollRecreation?.cooldown?.({ private: false, now: Date.now() }) ?? null;
+      return { ...result, policy, cooldown };
     })();
   });
 })();

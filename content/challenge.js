@@ -9,6 +9,21 @@
       margin: 0 0 0 .5rem;
     }
     .challenge-send { margin-left: .5rem; }
+    .challenge-duration {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem;
+      margin: 0 0 .65rem; color: var(--muted); font-size: .9rem;
+    }
+    .challenge-duration select {
+      min-width: 7rem; padding: .45rem .65rem; border: 1px solid var(--as-border, #73645f);
+      border-radius: .65rem; background: var(--as-panel, #181615); color: var(--as-text, #f8f5f4);
+      font: inherit; cursor: pointer;
+    }
+    .challenge-duration[hidden], .challenge-duration-summary[hidden] { display: none !important; }
+    .challenge-duration-summary { color: var(--accent); font-size: .9rem; font-weight: 600; }
+    .challenge-cooldown { color: var(--muted); font-size: .9rem; margin: .3rem 0 .65rem !important; }
+    .challenge-alternative { color: var(--muted); font-size: 1rem; }
+    .challenge-plan { display: flex; gap: .6rem; align-items: baseline; margin: .8rem 0; }
+    .challenge-plan input { accent-color: var(--as-accent, #f0d3c9); }
     .antiscroll-challenge[hidden], .antiscroll-challenge [hidden] { display: none !important; }
     .antiscroll-challenge p { margin: 0; }
     .antiscroll-challenge .challenge-timer {
@@ -219,6 +234,14 @@
     continueButton.className = "challenge-continue";
     const sendButton = button("I want to send a message");
     sendButton.className = "challenge-send";
+    const durationLabel = element("label", "challenge-duration", "Browsing duration");
+    const durationSelect = element("select");
+    durationLabel.append(durationSelect);
+    const durationSummary = element("p", "challenge-duration-summary");
+    durationSummary.hidden = true;
+    const cooldownNotice = element("p", "challenge-cooldown");
+    cooldownNotice.setAttribute("role", "status");
+    cooldownNotice.hidden = true;
     const details = element("div", "challenge-details");
     details.hidden = true;
     const timer = element("p", "challenge-timer");
@@ -274,6 +297,13 @@
     const policyNotice = element("p", "challenge-instructions");
     policyNotice.setAttribute("role", "status");
     policyNotice.hidden = true;
+    const alternative = element("p", "challenge-alternative");
+    alternative.hidden = true;
+    const planLabel = element("label", "challenge-plan", "I have chosen what I want to do and when I will finish.");
+    const planConfirm = element("input");
+    planConfirm.type = "checkbox";
+    planLabel.append(planConfirm);
+    planLabel.hidden = true;
     const feedback = element("p", "challenge-feedback");
     feedback.setAttribute("role", "status");
     const actions = element("div", "challenge-actions");
@@ -281,11 +311,11 @@
     startButton.disabled = true;
     const cancelButton = button("Cancel");
     actions.append(startButton, cancelButton);
-    details.append(policyNotice, timer, instructions, stats, prompt, accessiblePrompt, keyboard, warnings, feedback, actions);
+    details.append(durationSummary, policyNotice, timer, alternative, planLabel, instructions, stats, prompt, accessiblePrompt, keyboard, warnings, feedback, actions);
     const error = element("p", "challenge-feedback");
     error.setAttribute("role", "status");
     error.hidden = true;
-    container.append(continueButton, sendButton, details, error);
+    container.append(durationLabel, continueButton, sendButton, cooldownNotice, details, error);
     panel.append(container);
 
     let available = false;
@@ -306,7 +336,73 @@
     let firstMismatch = Infinity;
     let wordEnds = [];
     let displayDeadline = 0;
+    let durations = [];
+    let selectedDuration = 0;
+    let cooldownUntil = 0;
+    let cooldownTimer = null;
     const invalidated = new Set();
+
+    function durationText(ms) {
+      const seconds = Math.ceil(ms / 1000);
+      if (seconds % 60 === 0) return `${seconds / 60} ${seconds === 60 ? "minute" : "minutes"}`;
+      return `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+    }
+
+    function setDurations(optionsMs) {
+      const next = Array.isArray(optionsMs) ? [...new Set(optionsMs.filter(ms =>
+        Number.isSafeInteger(ms) && ms > 0 && ms <= 3600000))].sort((a, b) => a - b).slice(0, 8) : [];
+      if (next.length === durations.length && next.every((ms, i) => ms === durations[i])) return;
+      durations = next;
+      if (!durations.includes(selectedDuration)) selectedDuration = durations.at(-1) || 0;
+      durationSelect.replaceChildren(...durations.map(ms => {
+        const option = element("option", "", durationText(ms));
+        option.value = String(ms);
+        return option;
+      }));
+      durationSelect.value = String(selectedDuration || "");
+      updateContinue();
+    }
+
+    function updateContinue() {
+      if (!current && !busy) continueButton.disabled = !selectedDuration || cooldownUntil > Date.now();
+    }
+
+    function setCooldown(until) {
+      const next = Number.isSafeInteger(until) && until > Date.now() ? until : 0;
+      if (next === cooldownUntil) return;
+      cooldownUntil = next;
+      if (cooldownTimer !== null) clearTimeout(cooldownTimer);
+      cooldownTimer = null;
+      cooldownNotice.hidden = !next;
+      cooldownNotice.textContent = next ? `Browsing available at ${new Date(next).toLocaleString()}. Messages remain available.` : "";
+      if (next) scheduleCooldown();
+      updateContinue();
+      if (current) updateTime();
+    }
+
+    function scheduleCooldown() {
+      cooldownTimer = setTimeout(() => {
+        cooldownTimer = null;
+        if (cooldownUntil > Date.now()) scheduleCooldown();
+        else setCooldown(0);
+      }, Math.min(2147483647, Math.max(1, cooldownUntil - Date.now() + 1)));
+    }
+
+    planConfirm.addEventListener("change", event => {
+      if (!event.isTrusted || current?.mode !== "planning") {
+        planConfirm.checked = current?.mode === "planning" && typingComplete;
+        return;
+      }
+      typedText = planConfirm.checked ? "planned" : "";
+      typingComplete = planConfirm.checked;
+      updateTime();
+    });
+
+    durationSelect.addEventListener("change", () => {
+      const value = Number(durationSelect.value);
+      if (!current && !busy && durations.includes(value)) selectedDuration = value;
+      else durationSelect.value = String(selectedDuration || "");
+    });
 
     function invalidate(id) {
       if (typeof id !== "string" || !id || id.length > 128) return;
@@ -354,6 +450,9 @@
       input.value = "";
       input.disabled = false;
       input.readOnly = false;
+      alternative.hidden = planLabel.hidden = true;
+      planConfirm.checked = false;
+      for (const node of [instructions, stats, prompt, accessiblePrompt, keyboard, warnings]) node.hidden = false;
       caret.hidden = false;
       cancelButton.disabled = false;
       characters = [];
@@ -372,8 +471,11 @@
       startButton.disabled = true;
       details.hidden = true;
       container.classList.remove("challenge-active");
-      continueButton.disabled = false;
+      updateContinue();
       continueButton.hidden = false;
+      durationLabel.hidden = false;
+      durationSummary.hidden = true;
+      durationSelect.disabled = false;
       sendButton.disabled = false;
       sendButton.hidden = false;
       error.hidden = true;
@@ -396,9 +498,12 @@
       const remaining = Math.ceil(waitRemaining() / 1000);
       const nextTimer = remaining ? `Wait ${remaining} ${remaining === 1 ? "second" : "seconds"}` : "Wait complete";
       if (timer.textContent !== nextTimer) timer.textContent = nextTimer;
-      startButton.disabled = busy || !typingComplete || remaining > 0;
+      startButton.disabled = busy || !typingComplete || remaining > 0 || cooldownUntil > Date.now();
       let nextFeedback = "Keep typing.";
-      if (typingComplete) {
+      if (current.mode && current.mode !== "typing") {
+        nextFeedback = current.mode === "planning" && !typingComplete ? "Confirm your plan to continue." :
+          remaining ? "Finish waiting." : "Ready to start browsing.";
+      } else if (typingComplete) {
         nextFeedback = remaining ? "Typing complete. Finish waiting." : "Ready to start browsing.";
       } else if (typedText.length > current.prompt.length) {
         nextFeedback = typedText.startsWith(current.prompt)
@@ -509,6 +614,11 @@
 
     function display(challenge) {
       current = challenge;
+      const duration = Number.isSafeInteger(challenge.durationMs) && challenge.durationMs > 0
+        ? challenge.durationMs : selectedDuration;
+      durationSummary.textContent = `Browsing session · ${durationText(duration)}. You can finish early.`;
+      durationSummary.hidden = false;
+      durationLabel.hidden = true;
       // The background's monotonic clock has a different time origin. Start a
       // conservative local countdown when its challenge arrives.
       const waitMs = challenge.readyMono !== undefined && Number.isSafeInteger(challenge.policy?.waitSeconds) &&
@@ -527,6 +637,21 @@
       continueButton.hidden = true;
       sendButton.hidden = true;
       details.hidden = false;
+      if (challenge.mode && challenge.mode !== "typing") {
+        alternative.hidden = false;
+        alternative.textContent = challenge.mode === "breathing"
+          ? "If comfortable, breathe slowly in and out while you pause. Let your breathing settle naturally."
+          : challenge.mode === "planning" ? "Decide what you want to do during this browsing session and when to finish."
+            : "Take a quiet moment before starting your browsing session.";
+        planLabel.hidden = challenge.mode !== "planning";
+        for (const node of [instructions, stats, prompt, accessiblePrompt, keyboard, warnings]) node.hidden = true;
+        typingComplete = challenge.mode !== "planning";
+        typedText = "";
+        updateTime();
+        interval = setInterval(updateTime, 200);
+        (challenge.mode === "planning" ? planConfirm : cancelButton).focus();
+        return;
+      }
       accessiblePrompt.textContent = challenge.prompt;
       const fragment = document.createDocumentFragment();
       characters = Array.from(challenge.prompt, letter => {
@@ -545,15 +670,16 @@
     }
 
     continueButton.addEventListener("click", async event => {
-      if (!event.isTrusted || !available || busy || current) return;
+      if (!event.isTrusted || !available || busy || current || cooldownUntil > Date.now() || !durations.includes(selectedDuration)) return;
       busy = true;
+      durationSelect.disabled = true;
       continueButton.disabled = true;
       sendButton.disabled = true;
       error.hidden = true;
       const attempt = ++generation;
       let challenge;
       try {
-        challenge = await callbacks.start();
+        challenge = await callbacks.start(selectedDuration);
       } catch {
         // The background may be starting or reloading.
       }
@@ -562,7 +688,8 @@
         return;
       }
       busy = false;
-      continueButton.disabled = false;
+      updateContinue();
+      durationSelect.disabled = false;
       sendButton.disabled = false;
       if (validChallenge(challenge) && invalidated.has(challenge.id)) return;
       if (!validChallenge(challenge)) {
@@ -584,7 +711,7 @@
       if (attempt !== generation || !available) return;
       busy = false;
       sendButton.disabled = false;
-      continueButton.disabled = false;
+      updateContinue();
       if (!granted) showError("Unable to open messages. Try again.");
     });
 
@@ -595,7 +722,7 @@
     });
 
     startButton.addEventListener("click", async event => {
-      if (!event.isTrusted || !available || busy || !typingComplete || waitRemaining() > 0 ||
+      if (!event.isTrusted || !available || busy || !typingComplete || cooldownUntil > Date.now() || waitRemaining() > 0 ||
           !AntiScrollChallenge.matchesText(current, typedText)) return;
       const attempt = generation;
       busy = true;
@@ -698,7 +825,8 @@
 
     container.addEventListener("antiscroll-font-ready", measureTrack);
 
-    return Object.freeze({ reset, setAvailable, invalidate });
+    setDurations([300000]);
+    return Object.freeze({ reset, setAvailable, setDurations, setCooldown, invalidate });
   }
 
   globalThis.AntiScrollChallengeUI = Object.freeze({ mount });

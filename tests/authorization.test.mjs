@@ -7,6 +7,7 @@ import vm from 'node:vm';
 const scripts = await Promise.all([
   '../shared/settings.js',
   '../shared/friction.js',
+  '../shared/cooldown.js',
   '../shared/state.js',
   '../shared/challenge.js',
   '../authorization.js',
@@ -191,6 +192,50 @@ test('Instagram challenge requires actual elapsed time even if the wall clock ju
   assert.equal(h.storage.recreationLedger, undefined);
   await h.advance(challenge.readyAt + 1000, { elapsed: challenge.policy.waitSeconds * 1000 });
   assert.equal(await h.request('challenge-submit', { id: challenge.id, input: challenge.prompt }), true);
+});
+
+test('selected durations are validated, shared and ended only with the matching deadline', async () => {
+  const h = harness({ storage: { settings: { browseSeconds: 300, waitSeconds: 1, frictionEnabled: false,
+    cooldownEnabled: true, cooldownMinutes: [5, 10, 20] } } });
+  await h.hello('zero');
+  assert.equal(await h.request('challenge-start', { durationMs: 60001 }), null);
+  const c = await h.request('challenge-start', { durationMs: 60000 });
+  assert.deepEqual(c.durationOptionsMs, [60000, 180000, 300000]);
+  await h.advance(c.readyAt);
+  assert.equal(await h.request('challenge-submit', { id: c.id, input: c.prompt }), true);
+  const s = await h.status();
+  assert.equal(s.fullDurationMs, 60000);
+  assert.equal(await h.request('finish-full', { deadline: s.fullDeadline + 1 }), false);
+  assert.equal(await h.request('finish-full', { deadline: s.fullDeadline }), true);
+  assert.equal(await h.request('finish-full', { deadline: s.fullDeadline }), false);
+  assert.ok((await h.status()).cooldownUntil > s.fullDeadline);
+  assert.equal(await h.request('challenge-start', { durationMs: 60000 }), null);
+});
+
+test('alternative challenges require their own completion and preserve the chosen mode', async () => {
+  const h = harness({ storage: { settings: { challengeMode: 'wait', pauseSeconds: 6, frictionEnabled: false } } });
+  await h.hello('zero');
+  const c = await h.request('challenge-start', { durationMs: 60000 });
+  assert.equal(c.mode, 'wait');
+  assert.equal(c.prompt, '');
+  assert.equal(await h.request('challenge-submit', { id: c.id, input: '' }), false);
+  await h.advance(c.readyAt);
+  assert.equal(await h.request('challenge-submit', { id: c.id, input: '' }), true);
+});
+
+test('cooldown is shared across regular sites and containers while private policy stays separate', async () => {
+  const h = harness({ storage: { settings: { cooldownEnabled: true, frictionEnabled: false, waitSeconds: 1 } } });
+  await h.hello('zero');
+  const policy = h.recreation.policy({ now: 100000 });
+  const result = await h.recreation.run(() => h.recreation.commit({ now: 100000, site: 'youtube',
+    scope: 'regular:other', deadline: 110000, challenge: { id: 'yt', policy }, writes: {} }));
+  assert.equal(result.ok, true);
+  await h.recreation.run(() => h.recreation.adjustCooldown({ site: 'youtube',
+    changes: [{ scope: 'regular:other', previous: 110000, deadline: null }], writes: {} }));
+  assert.ok(h.recreation.cooldown().cooldownUntil);
+  assert.equal(h.recreation.cooldown({ private: true }).cooldownUntil, null);
+  assert.equal(await h.request('challenge-start', { durationMs: 60000 }), null);
+  assert.equal(h.storage.cooldownLedger.streak, 1);
 });
 
 test('a new explicit start replaces a lost cancellation without reusing the old wait', async () => {

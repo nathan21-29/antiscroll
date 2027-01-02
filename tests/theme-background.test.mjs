@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import vm from "node:vm";
 
 const themes = await readFile(new URL("../shared/themes.js", import.meta.url), "utf8");
-const background = await readFile(new URL("../theme-background.js", import.meta.url), "utf8");
+const background = await readFile(new URL("../preferences-background.js", import.meta.url), "utf8");
 
 function harness(initial) {
   let stored = structuredClone(initial), handler, writes = 0, reads = 0, beforeWrite = null;

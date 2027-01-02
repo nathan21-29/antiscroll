@@ -19,9 +19,10 @@ function setup() {
   let queue = Promise.resolve(), commits = 0;
   const recreation = { ready:Promise.resolve(), run(fn){const p=queue.then(fn);queue=p.catch(()=>{});return p;},
     policy(){return {wordCount:10,waitSeconds:1,tier:1};},
-    async commit({writes}){commits++;await browser.storage.local.set(writes);return {ok:true};} };
+    async commit({writes}){commits++;await browser.storage.local.set(writes);return {ok:true};},
+    async finishCooldown({writes}){await browser.storage.local.set(writes);return true;} };
   const ctx=vm.createContext({browser,Date:Clock,URL,crypto:webcrypto,Uint32Array,performance:{now:()=>mono},setInterval(){},setTimeout(){return 1;},clearTimeout(){},AntiScrollRecreation:recreation});
-  for (const p of ["shared/settings.js","shared/challenge.js","shared/youtube-routes.js","shared/youtube-budget.js","youtube-authorization.js"])
+  for (const p of ["shared/settings.js","shared/friction.js","shared/challenge.js","shared/youtube-routes.js","shared/youtube-budget.js","youtube-authorization.js"])
     vm.runInContext(readFileSync(p,"utf8"),ctx,{filename:p});
   const sender=(id,url,documentId="doc"+id,extra={})=>({id:"test",frameId:0,documentId,url,
     tab:{id,active:true,cookieStoreId:"firefox-default",...extra}});
@@ -50,6 +51,38 @@ test("timed grants serialize, expire and consume shared allowance", async () => 
   f.advance(6000);
   const state=await f.send({type:"yt:state"},b);
   assert.equal(state.fullDeadline,null); assert.equal(state.remainingMs,3000);
+});
+test("duration bounds and exact early finish retain spent allowance", async () => {
+  const f=setup(), a=f.sender(1,"https://www.youtube.com/");
+  await f.send({type:"yt:state"},a);
+  assert.equal(await f.send({type:"yt:challenge",durationMs:5001},a),null);
+  const c=await f.send({type:"yt:challenge",durationMs:5000},a);
+  f.advance(1000);
+  assert.equal(await f.send({type:"yt:submit",id:c.id,input:c.prompt},a),true);
+  const state=await f.send({type:"yt:state"},a);
+  assert.equal(state.fullDurationMs,5000);
+  f.advance(1000);
+  assert.equal(await f.send({type:"yt:finish",deadline:state.fullDeadline+1},a),false);
+  assert.equal(await f.send({type:"yt:finish",deadline:state.fullDeadline},a),true);
+  const ended=await f.send({type:"yt:state"},a);
+  assert.equal(ended.fullDeadline,null);
+  assert.equal(ended.remainingMs,7000);
+});
+test("lowering the daily allowance shortens or immediately ends an active grant", async () => {
+  for (const limit of [3, 1]) {
+    const f=setup(), a=f.sender(1,"https://www.youtube.com/");
+    await f.send({type:"yt:state"},a);
+    const c=await f.send({type:"yt:challenge"},a); f.advance(1000);
+    assert.equal(await f.send({type:"yt:submit",id:c.id,input:c.prompt},a),true);
+    const initial=await f.send({type:"yt:state"},a);
+    f.advance(2000); f.changeSettings({youtubeDailySeconds:limit});
+    const changed=await f.send({type:"yt:state"},a);
+    assert.equal(changed.fullDeadline,limit === 3 ? initial.fullDeadline-2000 : null);
+    f.advance(10000);
+    const expired=await f.send({type:"yt:state"},a);
+    assert.equal(expired.fullDeadline,null);
+    assert.equal(expired.remainingMs,0);
+  }
 });
 
 

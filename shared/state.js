@@ -158,11 +158,18 @@
       state.sendDeadline = now + sendDurationMs;
     } else if (event?.type === "message-sent" && state.sendDeadline !== null) {
       state.sendDeadline = now + sendDurationMs;
+    } else if (event?.type === "finish-full") {
+      state.fullDeadline = null;
+      state.fullDurationMs = null;
     } else if (event?.type === "start-full" && state.fullDeadline === null) {
       // The background dispatches this event only after validating the timed
       // challenge and the explicit start action. An active grant is immutable.
-      state.fullDeadline = now + settings.browseSeconds * 1000;
-      state.fullDurationMs = settings.browseSeconds * 1000;
+      const options = AntiScrollFriction.durationOptions(settings.browseSeconds * 1000);
+      const duration = AntiScrollFriction.selectedDuration(event.durationMs, options);
+      if (duration !== null) {
+        state.fullDeadline = now + duration;
+        state.fullDurationMs = duration;
+      }
     }
 
     if (Object.keys(state).every(key => state[key] === previous[key])) return previous;

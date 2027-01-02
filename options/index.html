@@ -9,6 +9,7 @@
   <script defer src="../shared/settings.js"></script>
   <script defer src="../shared/friction.js"></script>
   <script defer src="../shared/themes.js"></script>
+  <script defer src="../shared/profile.js"></script>
   <script defer src="theme.js"></script>
   <script defer src="options.js"></script>
 </head>
@@ -39,6 +40,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h5v-5h5V9h6M16 5h4v4"></path></svg>
           Adaptive friction
         </a>
+        <a href="#cooldown-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12M6 21h12M8 3v4l8 10v4M16 3v4L8 17v4"></path></svg>
+          Browsing cooldown
+        </a>
         <a href="#theme-section">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 0 0 18h1a2 2 0 0 0 1-4c-1-1 0-3 2-3h2a3 3 0 0 0 3-3 9 9 0 0 0-9-8Z"></path><path d="M7 10h.01M11 7h.01M16 8h.01"></path></svg>
           Theme
@@ -46,6 +51,14 @@
         <a href="#usage-section">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 15v-4m5 4V7m5 8v-6"></path></svg>
           Usage and privacy
+        </a>
+        <a href="#about-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5M12 8h.01"></path></svg>
+          About
+        </a>
+        <a href="#profile-section">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v5h16v-5M8 10l4 4 4-4M12 14V3"></path></svg>
+          Import &amp; export
         </a>
       </nav>
     </aside>
@@ -81,13 +94,27 @@
               <div class="settings-group">
                 <div class="setting-row">
                   <div class="setting-copy">
+                    <label for="challengeMode">Challenge style</label>
+                    <p id="challenge-description">Choose how to pause before recreational browsing. Every style requires an explicit start.</p>
+                  </div>
+                  <select id="challengeMode" name="challengeMode" aria-describedby="challenge-description"></select>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
                     <label for="waitSeconds">Override wait</label>
-                    <p id="wait-description">Wait time after selecting Continue anyway.</p>
+                    <p id="wait-description">Minimum wait for the typing challenge after selecting Continue anyway.</p>
                   </div>
                   <div class="duration">
                     <input id="waitSeconds" name="waitSeconds" type="number" step="1" required aria-describedby="durationHelp wait-description">
                     <span aria-hidden="true">seconds</span>
                   </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="pauseSeconds">Alternative pause</label>
+                    <p id="pause-description">Minimum wait for quiet waiting, breathing or planning. Enter 6–3,600 seconds. Adaptive friction may increase the wait.</p>
+                  </div>
+                  <div class="duration"><input id="pauseSeconds" name="pauseSeconds" type="number" min="6" max="3600" step="1" required aria-describedby="pause-description"><span aria-hidden="true">seconds</span></div>
                 </div>
                 <div class="setting-row">
                   <div class="setting-copy">
@@ -105,6 +132,41 @@
                     <input id="browseSeconds" name="browseSeconds" type="number" step="1" required aria-describedby="durationHelp browse-description">
                     <span aria-hidden="true">seconds</span>
                   </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="cooldown-section" hidden aria-labelledby="cooldown-heading" tabindex="-1">
+              <h2 id="cooldown-heading" class="visually-hidden">Browsing cooldown</h2>
+              <div class="settings-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="cooldownEnabled">Pause between browsing sessions</label>
+                    <p id="cooldown-description">After a recreational session ends, wait before starting another on either site. Messaging and intentional videos remain available.</p>
+                  </div>
+                  <input id="cooldownEnabled" name="cooldownEnabled" type="checkbox" aria-describedby="cooldown-description">
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="cooldownMinutes1">First cooldown</label>
+                    <p id="cooldown-minutes-description">Enter 1–180 minutes for each tier. Each tier must be at least as long as the previous one.</p>
+                  </div>
+                  <div class="duration"><input id="cooldownMinutes1" type="number" min="1" max="180" step="1" required aria-describedby="cooldown-minutes-description"><span aria-hidden="true">minutes</span></div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy"><label for="cooldownMinutes2">Second cooldown</label></div>
+                  <div class="duration"><input id="cooldownMinutes2" type="number" min="1" max="180" step="1" required aria-describedby="cooldown-minutes-description"><span aria-hidden="true">minutes</span></div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy"><label for="cooldownMinutes3">Third and later cooldowns</label></div>
+                  <div class="duration"><input id="cooldownMinutes3" type="number" min="1" max="180" step="1" required aria-describedby="cooldown-minutes-description"><span aria-hidden="true">minutes</span></div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <label for="cooldownResetMinutes">Reset after inactivity</label>
+                    <p id="cooldown-reset-description">Reset to the first tier after this much idle time following the end of the previous cooldown. Enter 1–1,440 minutes.</p>
+                  </div>
+                  <div class="duration"><input id="cooldownResetMinutes" name="cooldownResetMinutes" type="number" min="1" max="1440" step="1" required aria-describedby="cooldown-reset-description"><span aria-hidden="true">minutes</span></div>
                 </div>
               </div>
             </section>
@@ -196,9 +258,68 @@
               <a class="dashboard-link" href="../dashboard/index.html">Open usage dashboard</a>
             </section>
 
+            <section id="about-section" hidden aria-labelledby="about-heading" tabindex="-1">
+              <div class="settings-group about-intro">
+                <div class="about-brand">
+                  <img src="../assets/lock.svg" width="64" height="64" alt="">
+                  <div>
+                    <h2 id="about-heading">AntiScroll</h2>
+                    <p id="about-version" class="about-version"></p>
+                  </div>
+                </div>
+                <p>Make room for conversations. AntiScroll is a lightweight extension for Zen Browser that helps you stay connected on Instagram and use YouTube intentionally.</p>
+              </div>
+
+              <div class="settings-group about-details">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <h3>How it works</h3>
+                    <p>Keep direct messages and deliberately selected videos accessible while adding a configurable pause and time limit to recreational browsing.</p>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <h3>Privacy</h3>
+                    <p>Settings, access decisions and optional aggregate usage statistics stay on your device. No external services or telemetry are required.</p>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <h3>Open source</h3>
+                    <p>Released under the <a href="../LICENSE.txt" target="_blank" rel="noopener">Apache 2.0 license</a>. AntiScroll is currently in beta.</p>
+                    <div class="about-links">
+                      <a href="https://github.com/nathan21-29/antiscroll" target="_blank" rel="noopener noreferrer">View source on GitHub</a>
+                      <a href="https://github.com/nathan21-29/antiscroll/issues" target="_blank" rel="noopener noreferrer">Report an issue</a>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="profile-section" hidden aria-labelledby="profile-heading" tabindex="-1">
+              <h2 id="profile-heading" class="visually-hidden">Import &amp; export</h2>
+              <div class="settings-group">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <h3>Export profile</h3>
+                    <p>Download your saved settings, all custom themes and your selected theme as a YAML file. Unsaved edits are excluded.</p>
+                  </div>
+                  <button id="profile-export" type="button">Export YAML</button>
+                </div>
+                <div class="profile-import">
+                  <h3>Import profile</h3>
+                  <p id="profile-description">Choose a YAML profile to replace your saved settings and themes. You will be asked to confirm before anything changes.</p>
+                  <label for="profile-file">Profile file</label>
+                  <input id="profile-file" type="file" accept=".yaml,.yml,application/yaml,text/yaml" aria-describedby="profile-description">
+                  <button id="profile-import" type="button">Import YAML</button>
+                </div>
+              </div>
+              <p id="profile-status" class="profile-status" role="status" aria-live="polite"></p>
+            </section>
+
             <p id="durationHelp" class="duration-help"></p>
           </div>
-          <div class="actions">
+          <div id="settings-actions" class="actions">
             <p>Friction settings apply to new challenges. Theme changes apply immediately.</p>
             <div class="save-area">
               <button type="submit">Save settings</button>

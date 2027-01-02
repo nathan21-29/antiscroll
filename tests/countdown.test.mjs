@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../content/countdown.js', import.meta.url), 'utf8');
 
-function harness() {
+function harness(options = {}) {
   let now = 100000;
   let nextId = 0;
   const timers = new Map();
@@ -19,6 +19,7 @@ function harness() {
       this.attributes = new Map();
       this.children = [];
       this.textContent = '';
+      this.events = new Map();
       this.style = new Map();
       this.style.setProperty = this.style.set.bind(this.style);
       nodes.push(this);
@@ -26,8 +27,11 @@ function harness() {
     attachShadow() { this.shadow = new Element('shadow'); return this.shadow; }
     setAttribute(key, value) { this.attributes.set(key, value); }
     getAttribute(key) { return this.attributes.get(key) ?? null; }
+    addEventListener(type, callback) { this.events.set(type, callback); }
+    async click(isTrusted = true) { await this.events.get('click')?.({ isTrusted }); }
     append(...children) {
       for (const child of children) {
+        child.remove();
         child.parent = this;
         this.children.push(child);
       }
@@ -47,10 +51,10 @@ function harness() {
     clearTimeout(id) { timers.delete(id); },
   });
   vm.runInContext(source, context);
-  const view = context.AntiScrollCountdown.mount(parent);
+  const view = context.AntiScrollCountdown.mount(parent, { onFinish: options.onFinish });
   const host = nodes.find(node => node.tag === 'div' && node.shadow);
   const indicator = host.shadow.children[0];
-  return { view, host, parent, document, window, timers, indicator,
+  return { view, host, parent, document, window, timers, indicator, finish: host.shadow.children[1],
     now: () => now,
     jump(ms) { now += ms; },
     tick() {
@@ -152,4 +156,57 @@ test('shadow styling isolates the indicator and adapts to narrow and short panes
   assert.match(css, /@media \(max-width: 420px\), \(max-height: 420px\)/);
   assert.match(css, /AntiScroll Montserrat/);
   assert.equal(h.indicator.getAttribute('aria-hidden'), 'true');
+});
+
+test('only explicit trusted recreational finishes call the authority', async () => {
+  const calls = [];
+  const h = harness({ onFinish: grant => { calls.push(grant); } });
+  h.grant('DM_GRACE', 10000);
+  assert.equal(h.finish.hidden, true);
+  await h.finish.click();
+  h.grant('FULL', 10000);
+  assert.equal(h.finish.hidden, false);
+  assert.equal(h.host.getAttribute('role'), 'group');
+  await h.finish.click(false);
+  assert.equal(calls.length, 0);
+  await h.finish.click();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].mode, 'FULL');
+  assert.equal(calls[0].deadline, h.now() + 10000);
+  h.grant('YT_FULL', 12000);
+  await h.finish.click();
+  assert.equal(calls[1].mode, 'YT_FULL');
+  h.jump(12000);
+  await h.finish.click();
+  assert.equal(calls.length, 2);
+});
+
+test('finish can retry after failure and cannot overlap an outstanding request', async () => {
+  let reject;
+  let calls = 0;
+  const h = harness({ onFinish: () => { calls++; return new Promise((_, fail) => { reject = fail; }); } });
+  h.grant('FULL', 10000);
+  const pending = h.finish.click();
+  assert.equal(h.finish.disabled, true);
+  await h.finish.click();
+  assert.equal(calls, 1);
+  reject(new Error('offline'));
+  await pending;
+  assert.equal(h.finish.disabled, false);
+  assert.equal(h.finish.textContent, 'Finish browsing');
+});
+
+test('container fullscreen moves the controls into and out of the top layer', () => {
+  const h = harness({ onFinish() {} });
+  h.grant('YT_FULL', 10000);
+  const player = { localName: 'div', children: [], append(child) {
+    child.remove(); child.parent = this; this.children.push(child);
+  } };
+  h.document.fullscreenElement = player;
+  h.document.dispatchEvent(new Event('fullscreenchange'));
+  assert.equal(player.children[0], h.host);
+  h.document.fullscreenElement = null;
+  h.document.dispatchEvent(new Event('fullscreenchange'));
+  assert.equal(player.children.length, 0);
+  assert.equal(h.parent.children[0], h.host);
 });

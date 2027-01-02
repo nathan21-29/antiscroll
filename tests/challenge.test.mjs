@@ -172,10 +172,12 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
       createDocumentFragment: () => new FakeNode('#fragment', root),
     },
     CSSStyleSheet: class { replaceSync() {} },
-    Date: { now: () => now },
+    Date: class extends Date { static now() { return now; } },
     performance: { now: () => monotonic },
     setInterval: callback => { timer = callback; return 1; },
     clearInterval: () => { timer = null; },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
   });
   vm.runInContext(uiSource, context);
   const api = context.AntiScrollChallengeUI.mount(panel, handlers);
@@ -186,6 +188,12 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
     cancelButton: panel.find(node => node.textContent === 'Cancel'),
     container: panel.find(node => node.className === 'antiscroll-challenge'),
     input: panel.find(node => node.id === 'antiscroll-typing-input'),
+    duration: panel.find(node => node.tagName === 'select'),
+    durationSummary: panel.find(node => node.className === 'challenge-duration-summary'),
+    alternative: panel.find(node => node.className === 'challenge-alternative'),
+    plan: panel.find(node => node.tagName === 'input' && node.type === 'checkbox'),
+    cooldown: panel.find(node => node.className === 'challenge-cooldown'),
+    sendButton: panel.find(node => node.textContent === 'I want to send a message'),
     prompt: panel.find(node => node.className === 'challenge-prompt'),
     track: panel.find(node => node.className === 'challenge-track'),
     caret: panel.find(node => node.className === 'challenge-caret'),
@@ -199,6 +207,79 @@ function createUIHarness(callbacks = {}, wordCount = 10) {
     jumpWall(value) { now = value; timer?.(); },
   };
 }
+
+test('duration choices are bounded, retained across snapshots and sent before the challenge', async () => {
+  const requests = [];
+  const challenge = createChallenge({ wordCount: 10, waitMs: 1000, now: 1000 });
+  const ui = createUIHarness({ start: ms => { requests.push(ms); return { ...challenge, durationMs: ms }; } });
+  ui.api.setAvailable(true);
+  ui.api.setDurations([300000, 60000, 180000, 60000, -1, NaN, 3600001]);
+  assert.deepEqual(ui.duration.children.map(option => option.value), ['60000', '180000', '300000']);
+  ui.duration.value = '60000';
+  await ui.duration.dispatch('change');
+  ui.api.setDurations([60000, 180000]);
+  assert.equal(ui.duration.value, '60000');
+  await ui.continueButton.dispatch('click');
+  assert.deepEqual(requests, [60000]);
+  assert.equal(ui.durationSummary.hidden, false);
+  assert.match(ui.durationSummary.textContent, /1 minute.*finish early/);
+  await ui.cancelButton.dispatch('click');
+  assert.equal(ui.durationSummary.hidden, true);
+  ui.api.setDurations([]);
+  await ui.continueButton.dispatch('click');
+  assert.deepEqual(requests, [60000]);
+  assert.equal(ui.continueButton.disabled, true);
+});
+
+test('quiet and breathing pauses require the wait and explicit start', async () => {
+  for (const mode of ['wait', 'breathing']) {
+    const challenge = createChallenge({ mode, wordCount: 10, waitMs: 1000, now: 1000 });
+    const submits = [];
+    const ui = createUIHarness({ start: () => challenge, submit: (id, input) => { submits.push(input); return true; } });
+    ui.api.setAvailable(true);
+    await ui.continueButton.dispatch('click');
+    assert.equal(ui.alternative.hidden, false);
+    assert.equal(ui.prompt.hidden, true);
+    assert.equal(ui.startButton.disabled, true);
+    ui.advance(2000);
+    assert.equal(ui.startButton.disabled, false);
+    assert.deepEqual(submits, []);
+    await ui.startButton.dispatch('click');
+    assert.deepEqual(submits, ['']);
+  }
+});
+
+test('planning needs trusted confirmation and can be cancelled', async () => {
+  const challenge = createChallenge({ mode: 'planning', wordCount: 10, waitMs: 1000, now: 1000 });
+  const submits = [];
+  const ui = createUIHarness({ start: () => challenge, submit: (id, input) => { submits.push(input); return true; } });
+  ui.api.setAvailable(true);
+  await ui.continueButton.dispatch('click');
+  ui.advance(2000);
+  ui.plan.checked = true;
+  await ui.plan.dispatch('change', { isTrusted: false });
+  assert.equal(ui.startButton.disabled, true);
+  ui.plan.checked = true;
+  await ui.plan.dispatch('change');
+  assert.equal(ui.startButton.disabled, false);
+  await ui.startButton.dispatch('click');
+  assert.deepEqual(submits, ['planned']);
+});
+
+test('cooldown blocks recreational challenge while leaving messages available', async () => {
+  const ui = createUIHarness();
+  ui.api.setAvailable(true);
+  ui.api.setCooldown(5000);
+  assert.equal(ui.cooldown.hidden, false);
+  assert.match(ui.cooldown.textContent, /Messages remain available/);
+  assert.equal(ui.continueButton.disabled, true);
+  assert.equal(ui.sendButton.disabled, false);
+  await ui.continueButton.dispatch('click');
+  assert.deepEqual(ui.calls, []);
+  ui.api.setCooldown(0);
+  assert.equal(ui.cooldown.hidden, true);
+  assert.equal(ui.continueButton.disabled, false);
+});
 
 test('challenge UI requires correct typing, elapsed wait, and an explicit start action', async () => {
   const ui = createUIHarness();

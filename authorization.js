@@ -24,6 +24,9 @@
   let queue = Promise.resolve();
   let recreationLedger = null;
   let privateLedger = null;
+  let cooldownLedger = null, privateCooldown = null;
+  const cooldownAlarm = "antiscroll:cooldown";
+  let cooldownTimer = null;
 
   function isInstagram(value) {
     try {
@@ -70,7 +73,7 @@
             saved.nativeLeaseBoundary <= saved.updatedAt + nativeLeaseMs) nativeLeaseBoundary = saved.nativeLeaseBoundary;
       }
     } else state = authority.create(now);
-    return { key, persistent, state, sourceTab: null, latestReliableAt, nativeLeaseDeadline: null,
+    return { key, persistent, state, sessionId: null, sourceTab: null, latestReliableAt, nativeLeaseDeadline: null,
       nativeLeaseBoundary, revision: 0, currentSnapshot: null, lastSaved: null, deadlineTimer: null, retryTimer: null,
       storageHealthy: storageReadable };
   }
@@ -111,10 +114,11 @@
 
   let loadedContexts = {};
   function loadStorage() {
-    return browser.storage.local.get(["settings", "authorization", "authorizationContexts", "recreationLedger"]).then(stored => {
+    return browser.storage.local.get(["settings", "authorization", "authorizationContexts", "recreationLedger", "cooldownLedger"]).then(stored => {
       storageReadable = true;
       settings = AntiScrollSettings.normalize(stored.settings);
       recreationLedger = stored.recreationLedger ?? null;
+      cooldownLedger = stored.cooldownLedger ?? null;
       loadedContexts = stored.authorizationContexts && typeof stored.authorizationContexts === "object"
         ? stored.authorizationContexts : {};
       loadedContexts = Object.fromEntries(Object.entries(loadedContexts)
@@ -136,25 +140,108 @@
   }
   const loaded = loadStorage();
 
-  function recreationPolicy({ private: ephemeral = false, now = Date.now() } = {}) {
+  function recreationPolicy({ private: ephemeral = false, now = Date.now(), mode = null } = {}) {
     const ledger = AntiScrollFriction.ledgerFor(ephemeral ? privateLedger : recreationLedger, now);
-    return AntiScrollFriction.policy(settings, ledger.count, ledger.day);
+    return AntiScrollFriction.policy(settings, ledger.count, ledger.day, mode);
+  }
+
+  function cooldownState(ephemeral, now) {
+    return AntiScrollCooldown.reconcile(ephemeral ? privateCooldown : cooldownLedger, now, settings);
+  }
+  function cooldownPolicy({ private: ephemeral = false, now = Date.now() } = {}) {
+    return AntiScrollCooldown.policy(ephemeral ? privateCooldown : cooldownLedger, now, settings);
+  }
+  function scheduleCooldown() {
+    clearTimeout(cooldownTimer);
+    const now = Date.now();
+    const deadlines = [cooldownLedger, privateCooldown].filter(Boolean)
+      .flatMap(s => [...Object.values(s.active || {}), s.cooldownUntil]).filter(t => Number.isSafeInteger(t) && t > now);
+    if (deadlines.length) {
+      const when = Math.min(...deadlines);
+      browser.alarms.create(cooldownAlarm, { when });
+      cooldownTimer = setTimeout(() => enqueue(() => settleCooldown()).catch(() => {}), Math.max(0, when - now));
+    }
+    else browser.alarms.clear(cooldownAlarm).catch(() => {});
+  }
+  async function settleCooldown(now = Date.now()) {
+    for (const ephemeral of [false, true]) {
+      const old = ephemeral ? privateCooldown : cooldownLedger;
+      if (!old) continue;
+      let next = cooldownState(ephemeral, now);
+      if (!settings.youtubeEnabled) {
+        const active = Object.fromEntries(Object.entries(next.active).filter(([key]) => !key.startsWith("youtube:")));
+        next = { ...next, active };
+      }
+      const changed = JSON.stringify([old.streak, old.cooldownUntil, old.active]) !==
+        JSON.stringify([next.streak, next.cooldownUntil, next.active]);
+      const crossed = Number.isSafeInteger(old.cooldownUntil) &&
+        old.updatedAt < old.cooldownUntil && now >= old.cooldownUntil;
+      if (changed && !ephemeral) {
+        try { await browser.storage.local.set({ cooldownLedger: next }); } catch {
+          setTimeout(() => enqueue(() => settleCooldown()).catch(() => {}), 1000);
+          return false;
+        }
+      }
+      if (ephemeral) privateCooldown = next; else cooldownLedger = next;
+      if (changed || crossed) notifyCooldown();
+    }
+    scheduleCooldown(); return true;
+  }
+  function notifyCooldown() {
+    for (const ctx of contexts.values()) tick(ctx.key);
+    globalThis.AntiScrollYouTube?.cooldownChanged?.();
+  }
+  // Called inside the shared queue. Grant and cooldown changes share one write.
+  async function finishCooldown({ private: ephemeral = false, now, site, scope, deadline, writes }) {
+    const next = AntiScrollCooldown.finish(ephemeral ? privateCooldown : cooldownLedger, Date.now(), settings,
+      `${site}:${scope}`, deadline);
+    if (!ephemeral) {
+      try { await browser.storage.local.set({ ...writes, cooldownLedger: next }); }
+      catch { return false; }
+      cooldownLedger = next;
+    } else privateCooldown = next;
+    scheduleCooldown(); notifyCooldown(); return true;
+  }
+
+  async function adjustCooldown({ site, changes, writes }) {
+    const now = Date.now();
+    let regular = cooldownState(false, now), privateState = cooldownState(true, now);
+    for (const change of changes) {
+      const ephemeral = change.scope.startsWith("private:");
+      const state = ephemeral ? privateState : regular;
+      const next = AntiScrollCooldown.adjust(state, now, settings, `${site}:${change.scope}`,
+        change.previous, change.deadline, change.cancel === true);
+      if (ephemeral) privateState = next; else regular = next;
+    }
+    try { await browser.storage.local.set({ ...writes, cooldownLedger: regular }); }
+    catch { return false; }
+    cooldownLedger = regular; privateCooldown = privateState;
+    scheduleCooldown(); notifyCooldown(); return true;
   }
 
   // Call inside run(). The same storage write contains both the site's grant
   // and the daily count. Nothing is changed in memory when the write fails.
-  async function commitRecreation({ private: ephemeral = false, now = Date.now(), challenge, writes, site }) {
+  async function commitRecreation({ private: ephemeral = false, now = Date.now(), challenge, writes, site, scope, deadline }) {
     if (!storageReadable || !["instagram", "youtube"].includes(site) || !challenge?.policy ||
         !Number.isSafeInteger(now) || !writes || typeof writes !== "object") return { ok: false, reason: "invalid" };
-    const policy = recreationPolicy({ private: ephemeral, now });
+    const policy = recreationPolicy({ private: ephemeral, now, mode: challenge.policy.mode });
     if (AntiScrollFriction.stricter(policy, challenge.policy)) return { ok: false, reason: "stricter", policy };
+    const cooldownNow = Date.now();
+    const cooldown = cooldownPolicy({ private: ephemeral, now: cooldownNow });
+    if (cooldown.cooldownUntil) return { ok: false, reason: "cooldown", policy };
+    const oldCooldown = cooldownState(ephemeral, cooldownNow);
+    const nextCooldown = AntiScrollCooldown.start(oldCooldown, cooldownNow, settings, `${site}:${scope}`, deadline);
+    if (settings.cooldownEnabled && nextCooldown.active[`${site}:${scope}`] !== deadline)
+      return { ok: false, reason: "cooldown", policy };
     const ledger = AntiScrollFriction.ledgerFor(ephemeral ? privateLedger : recreationLedger, now);
     const next = { ...ledger, count: Math.min(Number.MAX_SAFE_INTEGER, ledger.count + 1) };
     if (!ephemeral) {
-      try { await browser.storage.local.set({ ...writes, recreationLedger: next }); }
+      try { await browser.storage.local.set({ ...writes, recreationLedger: next, cooldownLedger: nextCooldown }); }
       catch { return { ok: false, reason: "storage", policy }; }
       recreationLedger = next;
-    } else privateLedger = next;
+      cooldownLedger = nextCooldown;
+    } else { privateLedger = next; privateCooldown = nextCooldown; }
+    scheduleCooldown(); notifyCooldown();
     if (globalThis.AntiScrollUsageService && challenge.id) {
       Promise.resolve(AntiScrollUsageService.outcome(site, "override", challenge.id, ephemeral)).catch(() => {});
     }
@@ -165,8 +252,11 @@
     ready: loaded,
     run: enqueue,
     policy: recreationPolicy,
+    cooldown: cooldownPolicy,
+    finishCooldown,
+    adjustCooldown,
     commit: commitRecreation,
-    clearPrivate() { privateLedger = null; },
+    clearPrivate() { privateLedger = null; privateCooldown = null; },
   });
 
   async function ensureContext(ctx) {
@@ -178,11 +268,17 @@
     return { type: "antiscroll:access", instance, revision: ctx.revision, snapshot: ctx.currentSnapshot };
   }
 
+  function habit(site, event, id, ephemeral, selectedMs) {
+    if (id) Promise.resolve(globalThis.AntiScrollUsageService?.habit?.(site, event, id,
+      { private: ephemeral, selectedMs })).catch(() => {});
+  }
+
   function updateUsage(tabId, ctx, snapshot) {
     if (!globalThis.AntiScrollUsageService) return;
     const mode = snapshot.mode === "FULL" ? "recreational" :
       ["DM_UNREAD", "DM_GRACE", "DM_SEND", "TEMP_DM"].includes(snapshot.mode) ? "messaging" : "blocked";
     AntiScrollUsageService.setTab(tabId, { site: "instagram", mode, private: !ctx.persistent,
+      sessionId: mode === "recreational" ? ctx.sessionId : null,
       allowedModes: mode === "recreational" ? ["blocked"] : mode === "messaging" ? ["shared-media", "blocked"] : [],
       deadline: snapshot.nativeLeaseUntil ?? snapshot.deadline });
   }
@@ -239,8 +335,13 @@
       ctx.nativeLeaseDeadline = null;
       ctx.nativeLeaseBoundary = null;
       ctx.state = authority.transition(ctx.state, { type: "clock-rollback" }, now, settings);
+      ctx.sessionId = null;
     }
     expireNativeLease(ctx, now);
+    if (ctx.sessionId && ctx.state.fullDeadline !== null && now >= ctx.state.fullDeadline) {
+      habit("instagram", "expire", ctx.sessionId, !ctx.persistent);
+      ctx.sessionId = null;
+    }
     const previous = ctx.state;
     ctx.state = authority.transition(previous, event, now, settings);
     clearTimeout(ctx.retryTimer);
@@ -266,8 +367,10 @@
     const afterWrite = Date.now();
     if (ctx.nativeLeaseDeadline !== null && afterWrite >= ctx.nativeLeaseDeadline) return transition(ctx, { type: "tick" });
     const snapshot = authority.snapshot(ctx.storageHealthy ? ctx.state : authority.restore({}, afterWrite, settings), afterWrite);
+    const decorated = { ...snapshot, ...cooldownPolicy({ private: !ctx.persistent, now: afterWrite }),
+      durationOptionsMs: AntiScrollFriction.durationOptions(settings.browseSeconds * 1000) };
     const next = snapshot.mode === "DM_UNREAD" && ctx.nativeLeaseDeadline !== null
-      ? { ...snapshot, nativeLeaseUntil: ctx.nativeLeaseDeadline } : snapshot;
+      ? { ...decorated, nativeLeaseUntil: ctx.nativeLeaseDeadline } : decorated;
     for (const [tabId, document] of documents) if (document.partitionKey === ctx.key) updateUsage(tabId, ctx, next);
     if (JSON.stringify(next) !== JSON.stringify(ctx.currentSnapshot)) {
       ctx.currentSnapshot = next;
@@ -286,6 +389,7 @@
     enqueue(async () => {
       await loaded;
       const ctx = contexts.get(key);
+      await settleCooldown();
       if (ctx) await transition(ctx, { type: "tick" });
     }).catch(() => {});
   }
@@ -303,10 +407,12 @@
     }
   }
 
-  function challengeFor(document, ephemeral, now, policy = recreationPolicy({ private: ephemeral, now })) {
+  function challengeFor(document, ephemeral, now, durationMs, policy = recreationPolicy({ private: ephemeral, now }), episodeId = null) {
     const challenge = AntiScrollChallenge.createChallenge({ wordCount: policy.wordCount,
-      waitMs: policy.waitSeconds * 1000, now, monotonicNow: performance.now() });
-    return Object.freeze({ ...challenge, policy, site: "instagram", documentId: document.id });
+      waitMs: policy.waitSeconds * 1000, now, monotonicNow: performance.now(), mode: policy.mode });
+    return Object.freeze({ ...challenge, policy, durationMs,
+      durationOptionsMs: AntiScrollFriction.durationOptions(settings.browseSeconds * 1000),
+      episodeId: episodeId ?? challenge.id, site: "instagram", documentId: document.id });
   }
 
   function usageOutcome(site, kind, id, ephemeral) {
@@ -400,6 +506,7 @@
       if (!storageReadable) return null;
       for (const ctx of contexts.values()) tick(ctx.key);
     }
+    await settleCooldown();
     const tabId = sender.tab.id;
     const spec = contextKey(sender.tab);
     const ctx = contextFor(sender.tab);
@@ -438,6 +545,25 @@
         if (ctx.storageHealthy && result?.snapshot?.sendDeadline > Date.now()) invalidateContextChallenges(ctx);
         return result;
       }
+      case "antiscroll:finish-full": {
+        if (!eligibleTab(sender, message, document)) return false;
+        await transition(ctx, { type: "tick" });
+        if (!ctx.storageHealthy || ctx.state.fullDeadline === null ||
+            !Number.isSafeInteger(message.deadline) || message.deadline !== ctx.state.fullDeadline) return false;
+        const sessionId = ctx.sessionId;
+        const now = Date.now(), next = authority.transition(ctx.state, { type: "finish-full" }, now, settings);
+        const durable = persistedState({ ...ctx, state: next });
+        const staged = { ...loadedContexts, [ctx.key]: durable };
+        const ok = await finishCooldown({ private: !ctx.persistent, now, site: "instagram", scope: ctx.key,
+          deadline: message.deadline, writes: { authorizationContexts: staged } });
+        if (!ok) return false;
+        if (ctx.persistent) loadedContexts = staged;
+        ctx.state = next;
+        ctx.sessionId = null;
+        habit("instagram", "early-finish", sessionId, !ctx.persistent);
+        await transition(ctx, { type: "tick" });
+        return true;
+      }
       case "antiscroll:message-sent": {
         // A send confirmed by the original document may settle after the
         // user switches tabs. Still reject retired documents and stale reports.
@@ -453,21 +579,35 @@
         if (!eligibleTab(sender, message, document)) return null;
         await transition(ctx, { type: "tick" });
         if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return null;
+        if (cooldownPolicy({ private: !ctx.persistent }).cooldownUntil) return null;
         // A fresh explicit start always gets a fresh prompt and wait. A lost
         // cancellation or response must not revive an older completed wait.
-        const challenge = challengeFor(document, !ctx.persistent, Date.now());
+        const durationMs = AntiScrollFriction.selectedDuration(message.durationMs,
+          AntiScrollFriction.durationOptions(settings.browseSeconds * 1000));
+        if (durationMs === null) return null;
+        const challenge = challengeFor(document, !ctx.persistent, Date.now(), durationMs);
+        habit("instagram", "attempt", challenge.episodeId, !ctx.persistent, durationMs);
         challenges.set(tabId, challenge); return challenge;
       }
       case "antiscroll:challenge-cancel": {
         if (challenges.get(tabId)?.id === message.id) {
+          const challenge = challenges.get(tabId);
           challenges.delete(tabId);
-          if (message.explicit === true) usageOutcome("instagram", "cancel", message.id, !ctx.persistent);
+          if (message.explicit === true) {
+            usageOutcome("instagram", "cancel", message.id, !ctx.persistent);
+            habit("instagram", "abandon", challenge.episodeId, !ctx.persistent);
+          }
         }
         return null;
       }
       case "antiscroll:usage-leave":
         if (eligibleTab(sender, message, document) && ctx.currentSnapshot?.mode !== "FULL") {
           usageOutcome("instagram", "leave", document.id, !ctx.persistent);
+          const challenge = challenges.get(tabId);
+          if (challenge) {
+            habit("instagram", "abandon", challenge.episodeId, !ctx.persistent);
+            invalidateChallenge(tabId);
+          }
         }
         return null;
       case "antiscroll:challenge-submit": {
@@ -475,18 +615,25 @@
         const challenge = challenges.get(tabId);
         if (!challenge || challenge.id !== message.id || typeof message.input !== "string" || message.input.length > 2000 ||
             !AntiScrollChallenge.isComplete(challenge, message.input, Date.now(), performance.now())) return false;
+        if (AntiScrollFriction.selectedDuration(challenge.durationMs,
+          AntiScrollFriction.durationOptions(settings.browseSeconds * 1000)) === null) {
+          invalidateChallenge(tabId);
+          return false;
+        }
         await transition(ctx, { type: "tick" });
         if (!ctx.storageHealthy || ["CHECKING", "FULL"].includes(ctx.currentSnapshot?.mode)) return false;
         const now = Date.now();
-        const next = authority.transition(ctx.state, { type: "start-full" }, now, settings);
+        if (cooldownPolicy({ private: !ctx.persistent, now }).cooldownUntil) return false;
+        const next = authority.transition(ctx.state, { type: "start-full", durationMs: challenge.durationMs }, now, settings);
         if (next.fullDeadline === null || next.fullDeadline === ctx.state.fullDeadline) return false;
         const durable = persistedState({ ...ctx, state: next });
         const staged = { ...loadedContexts, [ctx.key]: durable };
         const result = await commitRecreation({ private: !ctx.persistent, now, challenge, site: "instagram",
+          scope: ctx.key, deadline: next.fullDeadline,
           writes: { authorizationContexts: staged } });
         if (!result.ok) {
           if (result.reason === "stricter") {
-            const replacement = challengeFor(document, !ctx.persistent, Date.now(), result.policy);
+            const replacement = challengeFor(document, !ctx.persistent, Date.now(), challenge.durationMs, result.policy, challenge.episodeId);
             challenges.set(tabId, replacement);
             return { replacement };
           }
@@ -494,6 +641,8 @@
         }
         if (ctx.persistent) loadedContexts = staged;
         ctx.state = next;
+        ctx.sessionId = challenge.episodeId;
+        habit("instagram", "start", ctx.sessionId, !ctx.persistent, challenge.durationMs);
         ctx.lastSaved = JSON.stringify(durable);
         ctx.storageHealthy = true;
         challenges.delete(tabId);
@@ -507,7 +656,7 @@
 
   const requestTypes = new Set(["antiscroll:hello", "antiscroll:observation", "antiscroll:sync", "antiscroll:pagehide",
     "antiscroll:challenge-start", "antiscroll:challenge-cancel", "antiscroll:challenge-submit",
-    "antiscroll:start-send", "antiscroll:message-sent", "antiscroll:usage-leave"]);
+    "antiscroll:start-send", "antiscroll:message-sent", "antiscroll:usage-leave", "antiscroll:finish-full"]);
   browser.runtime.onMessage.addListener((message, sender) => {
     if (message?.type === "antiscroll:friction-preview" && sender.id === browser.runtime.id &&
         typeof browser.runtime.getURL === "function" && sender.url === browser.runtime.getURL("options/index.html")) {
@@ -522,6 +671,10 @@
   });
 
   browser.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === cooldownAlarm) {
+      enqueue(() => settleCooldown()).catch(() => {});
+      return;
+    }
     if (typeof alarm.name !== "string" || !alarm.name.startsWith(alarmPrefix)) return;
     const key = decodeURIComponent(alarm.name.slice(alarmPrefix.length));
     tick(key);
@@ -547,7 +700,7 @@
     browser.windows.onRemoved.addListener(() => {
       enqueue(async () => {
         const windows = await browser.windows.getAll();
-        if (!windows.some(window => window.incognito)) privateLedger = null;
+        if (!windows.some(window => window.incognito)) { privateLedger = null; privateCooldown = null; scheduleCooldown(); }
       }).catch(() => {});
     });
   }
@@ -581,10 +734,11 @@
     if (area !== "local" || !changes.settings) return;
     enqueue(async () => {
       await loaded; settings = AntiScrollSettings.normalize(changes.settings.newValue);
+      await settleCooldown();
       for (const ctx of contexts.values()) await transition(ctx, { type: "tick" });
     }).catch(() => {});
   });
   loaded.then(() => {
-    for (const ctx of contexts.values()) tick(ctx.key);
+    enqueue(async () => { await settleCooldown(); for (const ctx of contexts.values()) tick(ctx.key); }).catch(() => {});
   }).catch(() => {});
 })();
